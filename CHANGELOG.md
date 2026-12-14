@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.13.3
+
+- `search()`: new `highlights` option. Pass `true` for verbatim highlight passages with the API defaults, or `{ maxCharacters, query }`. `maxCharacters` is the total highlight characters per result (integer 500 to 25000, API default 3000). `query` picks passages with a different question than the search query (max 1000 characters). The SDK sends `highlights` only when you set it. It returns an error response before any request is sent if `maxCharacters` is out of range, if `query` is too long, or if `highlights` is used with `fastMode` or `urlOnly`. An empty object is sent as `true`.
+- `SearchResult` gains `highlights` (`string[]`) and `highlight_scores` (`number[]`, 0 to 1, same order). A result with highlights has no `content`, so `SearchResult.content` is now optional. New exported `HighlightsConfig` type.
+- TypeScript: `SearchResult.content` is now optional in the type. Code that reads `result.content` needs a check for `undefined`.
+
 ## 2.13.2
 
 - Security: the `axios` dependency is now `^1.22.0` (was `^1.18.1`). This removes the known axios advisories from what the SDK installs.
