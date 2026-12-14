@@ -30,7 +30,7 @@ for (const result of response.results) {
 }
 ```
 
-Get **$10 free credits** when you sign up at [platform.valyu.ai](https://platform.valyu.ai). No credit card required.
+Get **free credits** when you sign up at [platform.valyu.ai](https://platform.valyu.ai). No credit card required.
 
 ## APIs
 
@@ -309,6 +309,7 @@ const definition: WorkflowDefinition = {
   inputs: { company: { type: "string", max_length: 120 } },
   steps: {
     R1: { kind: "research", mode: "fast", query: "Profile {{inputs.company}}: business, owners, risks." },
+    V1: { kind: "verify", tier: "fast", inputs: ["R1.report"] }, // the verify tier is set here, not per run
     C1: { kind: "checkpoint", reviews: ["R1.report"] },
     F1: { kind: "output", type: "docx", program: "agent",
           instructions: "A one-page brief. Plain tone.", inputs: ["C1.R1.report"] },
@@ -326,11 +327,11 @@ if (check.success) for (const i of check.errors) console.log(i.code, i.step, i.p
 const saved = await wf.definitions.save(definition);
 
 // 3. Estimate (free). `inputs` can be partial. The estimate gives credits (`min`, `max`) and USD (`usd.min`, `usd.max`). It is provisional.
-const est = await wf.runs.estimate({ workflow: "company-brief", inputs: { company: "Acme" }, tier: "fast" });
+const est = await wf.runs.estimate({ workflow: "company-brief", inputs: { company: "Acme" } });
 
 // 4. Start a run. This reserves spend. A repeat with the same key gives the same run.
 const run = await wf.runs.start({
-  workflow: "company-brief", inputs: { company: "Acme" }, tier: "fast",
+  workflow: "company-brief", inputs: { company: "Acme" },
   idempotencyKey: "company-brief-acme-1",
 });
 if (!run.success) throw new Error(run.error);
@@ -358,7 +359,114 @@ if (state.success && state.status === "completed") {
 
 A definition can hold `client_data`, a JSON object of your own, at most 16,384 bytes. The server keeps it and returns it as it is, on save, get and fork.
 
+A loop repeats a group of steps, at most 5 times, and stops early when a plain test on the data holds. Steps after the loop read the last round that ran as `<loop>.<step>.<output>`. `carry` gives each round what the round before made.
+
+```ts
+const definition = {
+  name: "suppliers",
+  inputs: { part: { type: "string" } },
+  steps: {
+    search: {
+      kind: "research",
+      query: "Find suppliers of {{inputs.part}}. The attached file lists the suppliers found so far. Add only new ones and return the merged list.",
+      output_schema: { type: "object", properties: { suppliers: {
+        type: "array", maxItems: 30, items: { type: "object", properties: { name: { type: "string" } } } } } },
+    },
+    summary: { kind: "research", query: "Summarise the suppliers.", inputs: [{ from: "find_suppliers.search.output_data" }] },
+  },
+  loops: {
+    find_suppliers: {
+      steps: ["search"],
+      max_rounds: 4,
+      until: { ref: "search.output_data", path: "suppliers", count_gte: 10 },
+      carry: { search: { previous: "search.output_data" } },
+    },
+  },
+  outputs: ["summary.report"],
+};
+```
+
+`carry[step].previous` is one ref or a list of 1 to 3 refs with no repeat. A ref is `<step>.output_data` (data, a JSON file), `<step>.report` (the report of a research body step) or `<verify step>.findings` (what a verify step found, a JSON file with `corrections` and `open_questions`). To make a report better in each round, stop on a verify step and carry the report and its findings. Tell the step in its `query` what to do with the carried items. Round 1 gets nothing.
+
+```ts
+const definition: WorkflowDefinition = {
+  name: "market",
+  inputs: { topic: { type: "string" } },
+  steps: {
+    market: {
+      kind: "research",
+      query: "Size the market for {{inputs.topic}}. If a report and a findings file are attached, this is a repeat round. Correct each issue in the findings file with the source it names, and keep what the verify step confirmed.",
+    },
+    note: { kind: "output", type: "pdf", program: "agent", inputs: ["loop1.market.report"] },
+  },
+  loops: {
+    loop1: {
+      steps: ["market"],
+      max_rounds: 4,
+      until: { verify: { ref: "market.report", tier: "standard" } },
+      carry: { market: { previous: ["market.report", "loop1_until.findings"] } },
+    },
+  },
+  outputs: ["note.file"],
+};
+```
+
+A `pdf` output step (`program: "agent"`) lays out the bound reports as a PDF. It needs at least one report input, and `instructions` is optional (a request for a summary gives a short PDF). The file is `<step>.file`.
+
+A run read has `loops` (`rounds_run`, `stop`, `value`). Each copy of a body step has `loop` (`id`, `step`, `round`, `of`), and a round that did not run has `status: "skipped"` and `skip_reason: "loop_condition_met"`.
+
+To run a saved workflow on a schedule, create a schedule. It pins one version and uses fixed inputs. A schedule takes no `tier` and no upload in `inputs`. If the workflow needs `allowPublish` or `allowUltrasearch`, send it at create. A scheduled run has `trigger` with `kind: "schedule"`, `schedule_id` and `slot`. With `webhookUrl`, each scheduled run sends its webhooks (the payload has `schedule_id`), signed with the secret of the schedule.
+
+```ts
+const trigger = { kind: "schedule", cadence: { every: "week", weekday: "mon", at: "09:00" }, timezone: "Europe/London" } as const;
+const preview = await wf.schedules.preview({ trigger });   // preview.next_fires: the next 5 fire times, nothing saved
+
+const sched = await wf.schedules.create({ workflow: "company-brief", trigger, inputs: { company: "Acme" }, runName: "Acme brief {date}" });
+if (!sched.success) throw new Error(sched.error);          // sched.id, sched.next_run_at
+
+await wf.schedules.update(sched.id, { webhookUrl: "https://example.com/hook" }); // run webhooks; the answer has webhook_secret once
+await wf.schedules.runNow(sched.id);                       // one run now; the timing does not change
+await wf.schedules.pause(sched.id);                        // pause, then resume
+await wf.schedules.resume(sched.id);
+await wf.schedules.update(sched.id, { trigger: { ...trigger, timezone: "UTC" } });
+await wf.schedules.list({ status: "active" });
+await wf.schedules.delete(sched.id);
+```
+
 Every call returns `{ success: true, ...body }` or `{ success: false, error, code, httpStatus, fields, details }`. A failed call does not throw. The `error` text holds the error code and each issue with its `step` and `path`. Run statuses are `queued`, `running`, `awaiting_input`, `completed`, `failed` and `cancelled`. Prices are provisional and can change.
+
+#### Fork, delete, find and share a run
+
+```typescript
+const preview = await wf.runs.forkPreview(runId, { inputs: { company: "Beta" } }); // free: which steps are reused
+await wf.runs.fork(runId, { inputs: { company: "Beta" }, planDigest: preview.plan_digest, idempotencyKey: "fork-1" });
+await wf.runs.findings(runId, "verify_report");   // what a verify step did
+await wf.runs.findTask(taskId);                   // { run_id, step_id, ... }
+await wf.runs.setShare(runId, { public: true });  // the public read-only link
+await wf.runs.delete(runId);                      // a 202 answer: call again after retry_after seconds
+const page = await wf.definitions.listPage({ limit: 10 });  // { definitions, next_cursor }
+```
+
+#### Idempotency and response headers
+
+`runs.start`, `runs.fork`, `runs.retry`, `schedules.create`, `schedules.runNow` and `activations.create` take `idempotencyKey` (sent as `Idempotency-Key`). The same key and request returns the first result and sets `idempotentReplayed: true` on it. A result also has `retryAfter` (seconds) when the API sent `Retry-After`, for example on a 429 or on a run read, and `etag` on a run read. Pass the `etag` back with `runs.get(runId, { ifNoneMatch: etag })`: when the run did not change, you get `{ success: true, notModified: true, etag }`. `runs.wait()` does this for you.
+
+#### Monitor triggers
+
+A definition can hold `triggers`: monitor blocks that start a run for each match. Save a version, then turn the trigger on with `workflows.activations`. A workflow has a schedule or a trigger, never both. Monitor triggers need a subscription plan and an API key with no budget cap.
+
+```typescript
+definition.triggers = {
+  new_paper: { kind: "monitor", query: "in vivo CRISPR base editing delivery", sources: ["arxiv", "pubmed"] },
+};
+await wf.definitions.save(definition);
+await wf.activations.previewTriggers({ name: "company-brief" });                       // free
+const act = await wf.activations.create({ workflow: "company-brief", dailyCap: 20, runName: "Paper {title} {date}" }); // on
+await wf.activations.test(act.id, { sample: { company: "Acme" }, confirm: true });       // one real, paid run
+await wf.activations.events(act.id, { status: "started" });                              // matches of the last 14 days
+await wf.activations.update(act.id, { dailyCap: null });                                 // clear the cap
+await wf.activations.pause(act.id);                                                      // also: resume, on, off, diff, get, list, delete
+```
 
 #### Task templates (deprecated)
 
@@ -414,6 +522,156 @@ await valyu.workflows.create({
 
 </details>
 
+### Monitor
+
+A monitor is a standing query. Valyu scores every new paper, preprint, clinical trial and patent from the sources you choose against it, and a match becomes an alert that can go to a signed webhook or email, return structured JSON, or start a DeepResearch task. Monitor is available on every plan until 1 January 2027, billed in credits; from then it needs a subscription plan. It works with any API key. A monitor's charges count against the spend cap of the key that created it, so a budget-capped key is the simplest way to bound what a monitor can spend.
+
+A monitor has three independent features, each off (`null`) unless you set it:
+
+- `digest`: when you hear about matches. Off: each match as it happens. On: matches are batched and delivered on a schedule, `{ every: "day" | "week" | "month", at: "HH:00", timezone, days }`. `{}` is a daily digest at 09:00 UTC.
+- `deepResearch`: run a DeepResearch task on matches, `{ mode, query, settings }`. `{}` turns it on with the defaults. Without a digest one task runs per match; with one, one task per digest.
+- `extract`: read each match into your JSON Schema (below).
+
+On `update`, `digest: null` or `deepResearch: null` turns that feature off.
+
+Pin `sources` to what you need: a monitor is charged daily per source (arxiv 40 credits, pubmed 20, every other source 5), and leaving `sources` out watches all 8 for 90 credits a day.
+
+```typescript
+const created = await valyu.monitor.create({
+  query: "in vivo CRISPR base editing",
+  name: "CRISPR delivery",
+  sources: ["arxiv", "pubmed", "biorxiv"],
+  webhookUrl: "https://example.com/hooks/valyu",
+});
+
+if (created.success && created.monitor) {
+  // The signing secret is returned once. Store it.
+  const { id, webhook_secret } = created.monitor;
+  console.log(id, webhook_secret);
+
+  // A weekly digest on Mondays and Thursdays, with a fast DeepResearch report per digest
+  await valyu.monitor.update(id, {
+    digest: { every: "week", days: [1, 4], at: "09:00", timezone: "Europe/London" },
+    deepResearch: { mode: "fast" },
+  });
+
+  // Back to alerts only, each as it happens
+  await valyu.monitor.update(id, { digest: null, deepResearch: null });
+
+  // Pull alerts, newest first
+  const { alerts = [] } = await valyu.monitor.alerts.list({ monitorId: id, limit: 20 });
+
+  // Tell the monitor how a match did
+  if (alerts.length > 0) {
+    await valyu.monitor.feedback.submit(alerts[0].id, { isMatch: false, feedback: "Only a passing mention." });
+  }
+
+  // Stop and restart matching
+  await valyu.monitor.pause(id);
+  await valyu.monitor.resume(id);
+} else {
+  console.error(created.code, created.httpStatus, created.error); // e.g. "monitor_exists", "subscription_required"
+}
+```
+
+#### JSON output
+
+Give a monitor an `extract.schema` (a JSON Schema with `"type": "object"` or `"array"` at the top) and every match is read into it. The result is on the alert and the webhook as `extracted`. It costs 2 credits per match and cannot be combined with `deepResearch` or a `digest`.
+
+```typescript
+const trials = await valyu.monitor.create({
+  query: "Phase 3 trials of GLP-1 drugs",
+  sources: ["clinicaltrials"],
+  extract: {
+    schema: {
+      type: "object",
+      properties: {
+        sponsor: { type: "string" },
+        drug: { type: "string" },
+        enrollment: { type: "integer", nullable: true },
+      },
+    },
+  },
+});
+
+if (trials.success && trials.monitor) {
+  const { alerts: matches = [] } = await valyu.monitor.alerts.list({ monitorId: trials.monitor.id });
+  console.log(matches[0]?.extracted); // { sponsor: "...", drug: "...", enrollment: 450 }
+} else {
+  console.error(trials.code, trials.error);
+}
+```
+
+#### Clinical trials and patents
+
+Clinical trial alerts also carry `alert.clinical_trial`: `nct_id`, `is_new` (a new registration or an update), `overall_status`, `phases`, `enrollment`, `has_results` and `changes` (each tracked field that moved since the trial's previous revision, with `from` and `to`). One alert is one registry revision, so a study can alert more than once. Patent alerts carry `alert.patent`: `patent_uid`, `patent_number`, `kind_code`, `assignee`, `filing_date` and `ipc`. Clinical trials arrive daily, US patents weekly on Tuesdays and European patents on Wednesdays.
+
+#### Webhook payloads
+
+Each delivery is a JSON body with a `type`:
+
+| `type` | Body |
+|---|---|
+| `monitor.alert` | `{ type, monitor_id, alert }`, one per match |
+| `monitor.digest` | `{ type, monitor_id, deepresearch_id, alerts }`, one per digest run; `deepresearch_id` is `null` when research is off |
+| `monitor.test` | `{ type, monitor_id, sent_at }`, from `monitor.testWebhook(id)` |
+| `monitor.paused` | `{ type, monitor_id, paused_reason, paused_at }`, once when the system pauses the monitor because its key's spend cap or the organisation's balance cannot pay or, from 1 January 2027, the organisation has no subscription plan |
+
+Deliveries are at least once, so the same event can arrive twice: dedupe on the `webhook-id` header.
+
+#### Verifying webhooks
+
+Each webhook is signed twice over the same raw body: Standard Webhooks headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`) and Valyu headers (`X-Valyu-Timestamp`, `X-Valyu-Signature`). `verifyMonitorWebhook` checks them from the raw body and the request headers in one call:
+
+```typescript
+import express from "express";
+import { verifyMonitorWebhook } from "valyu-js";
+
+const app = express();
+
+app.post("/hooks/valyu", express.raw({ type: "application/json" }), (req, res) => {
+  // req.body is the raw Buffer. Verify before you parse it.
+  if (!verifyMonitorWebhook(req.body, req.headers, webhookSecret)) {
+    return res.sendStatus(401); // wrong or missing signature, or a timestamp more than 5 minutes old
+  }
+  const event = JSON.parse(req.body.toString("utf8"));
+  res.sendStatus(204);
+});
+```
+
+It accepts Node's `req.headers` or a Web `Headers` object, and never throws: anything it cannot verify returns `false`. To check one signature scheme from individual header values, use `verifyMonitorWebhookSignature(rawBody, signature, timestamp, secret, { webhookId })`. Standard Webhooks libraries also accept the `webhook_secret` as it is.
+
+Failed calls return `success: false` with `error` (readable, ending with the API's `hint` on what to do), and `code`, `httpStatus`, `hint`, `retryable`, `requestId`, `fieldErrors` and `recovery` when the API sent them. Branch on `code`. `create` and `resume` return HTTP 402 when today's charge cannot be paid: `spend_cap_reached` means the key that created the monitor hit its spend cap (raise the cap, or use a key with room), and `insufficient_credits` means the organisation is out of credits (top up). From 1 January 2027, every Monitor call (`create` and `resume` included) returns HTTP 403 `subscription_required` for an organisation without a subscription plan, with `recovery.upgrade_url` to subscribe. An option key the SDK does not know (such as `monitor_id` for `monitorId`) fails the same way, before any request is sent.
+
+When the system pauses a monitor for the same reasons, it sets `active: false` and `paused_reason` (`"spend_cap_reached"` or `"insufficient_credits"`, and from 1 January 2027 `"subscription_required"` for an organisation without a subscription plan), sends one `monitor.paused` webhook and emails the owner once. `paused_reason` is `null` while the monitor is active and when you paused it yourself. Fix the cause, then `monitor.resume(id)`.
+
+`monitor.testWebhook(id)` returns `{ success, delivered, receiver_status_code, receiver_error }`: `success` is about the call, the rest is how your receiver answered.
+
+If a retried `create` returns `monitor_exists`, the first call succeeded: the secret was only in its response, so call `monitor.rotateWebhookSecret(recovery.monitor_id)` to get a new one.
+
+<details>
+<summary>All Monitor methods</summary>
+
+| Method | Description |
+|---|---|
+| `monitor.create(options)` | Create a monitor |
+| `monitor.list(options?)` | List monitors, newest first |
+| `monitor.get(id)` | Read one monitor |
+| `monitor.update(id, options)` | Change a monitor (only the fields you send) |
+| `monitor.delete(id)` | Delete a monitor |
+| `monitor.pause(id)` | Pause a monitor (`update(id, { active: false })`) |
+| `monitor.resume(id)` | Resume a paused monitor (`update(id, { active: true })`) |
+| `monitor.testWebhook(id)` | Send a signed test event to the monitor's webhook |
+| `monitor.rotateWebhookSecret(id)` | Replace the signing secret |
+| `monitor.alerts.list(options?)` | List alerts (filter by monitor, status, time) |
+| `monitor.alerts.get(id)` | Read one alert |
+| `monitor.feedback.submit(alertId, options)` | Say how a match did |
+| `monitor.feedback.get(alertId)` | Read the feedback for an alert |
+| `monitor.feedback.delete(alertId)` | Remove the feedback for an alert |
+| `monitor.feedback.list(monitorId, options?)` | List a monitor's feedback |
+
+</details>
+
 ### Data Sources
 
 List available data sources programmatically.
@@ -459,7 +717,7 @@ Search, answer and DeepResearch responses may also carry non-fatal `warnings` (`
 
 ## Rate Limiting
 
-The API returns `429` when a request exceeds your plan's rate limit. The SDK retries `search()`, `contents()`, `answer()`, `deepresearch.create()`, `batch.create()` and `batch.addTasks()` automatically on a `429` — these requests are never accepted when rate-limited, so a retry is always safe. Retries wait for the amount of time the server asks for (capped at 60 seconds per attempt).
+The API returns `429` when a request exceeds your plan's rate limit. The SDK retries `search()`, `contents()`, `answer()`, `deepresearch.create()`, `monitor.create()`, `batch.create()` and `batch.addTasks()` automatically on a `429`. These requests are never accepted when rate-limited, so a retry is always safe. Retries wait for the amount of time the server asks for (capped at 60 seconds per attempt).
 
 ```typescript
 // Default: up to 2 automatic retries. Set 0 to disable.

@@ -1,4 +1,12 @@
 import type {
+  WorkflowActivation,
+  WorkflowActivationCreateOptions,
+  WorkflowActivationEvent,
+  WorkflowActivationEventsOptions,
+  WorkflowActivationTestOptions,
+  WorkflowActivationUpdateOptions,
+  WorkflowBlockDiff,
+  WorkflowTriggerPreviewOptions,
   WorkflowApiResult,
   WorkflowCheckpointApproveOptions,
   WorkflowDefinition,
@@ -12,6 +20,12 @@ import type {
   WorkflowRunListOptions,
   WorkflowRunOptions,
   WorkflowRunSummary,
+  WorkflowCheckpoint,
+  WorkflowSchedule,
+  WorkflowScheduleCreateOptions,
+  WorkflowScheduleListOptions,
+  WorkflowScheduleTrigger,
+  WorkflowScheduleUpdateOptions,
   WorkflowRetryOptions,
   WorkflowShareOptions,
   WorkflowUploadOptions,
@@ -92,9 +106,44 @@ import {
   WorkflowDeleteResponse,
   RateLimitDetail,
   ResponseWarning,
+  MonitorCreateOptions,
+  MonitorUpdateOptions,
+  MonitorListOptions,
+  MonitorAlertsListOptions,
+  MonitorFeedbackOptions,
+  MonitorFeedbackListOptions,
+  MonitorResponse,
+  MonitorListResponse,
+  MonitorDeleteResponse,
+  MonitorWebhookTestResponse,
+  MonitorAlertResponse,
+  MonitorAlertsListResponse,
+  MonitorFeedbackResponse,
+  MonitorFeedbackListResponse,
+  MonitorFeedbackDeleteResponse,
+  MonitorErrorResponse,
+  MonitorWebhookVerifyOptions,
+  WebhookHeaderValue,
+  WorkflowDefinitionListPageOptions,
+  WorkflowDefinitionListItem,
+  WorkflowDefinitionVersionsPageOptions,
+  WorkflowDefinitionForkFromOptions,
+  WorkflowTriggerPreview,
+  WorkflowForkRunOptions,
+  WorkflowForkPreview,
+  WorkflowRunDeleteResult,
+  WorkflowTaskLocation,
+  WorkflowRunShare,
+  WorkflowRunGetOptions,
+  WorkflowActivationListOptions,
+  WorkflowStepFindings,
 } from "./types";
 
-const SDK_VERSION = "2.12.4";
+const SDK_VERSION = "2.13.3";
+
+
+// The run-level `tier` option is deprecated. Warn once per process.
+let workflowRunTierWarned = false;
 
 const ANSWER_DEPRECATION_MESSAGE =
   "Valyu.answer() is deprecated and stops working on 2026-12-17. Use DeepResearch with mode: 'instant' (valyu.deepresearch.create({ query, mode: 'instant' })) or search(). Migration guide: https://docs.valyu.ai/api-reference/endpoint/answer#migrate-from-answer";
@@ -294,9 +343,9 @@ export class RateLimitError extends Error {
 /**
  * Human-readable text for a 429 body specifically: its `message` (e.g.
  * "Search rate limit reached: ..."), else its `error`, else `fallback`.
- * A 429's `error` is a machine code ("rate_limited"), not the human text —
+ * A 429's `error` is a machine code ("rate_limited"), not the human text -
  * the opposite of bodyErrorText's assumption for every other endpoint,
- * where `error` already IS the human-readable string — so this is kept
+ * where `error` already IS the human-readable string - so this is kept
  * separate rather than changing bodyErrorText itself.
  */
 function rateLimitErrorText(data: any, fallback: string): string {
@@ -488,15 +537,293 @@ export function verifyContentsWebhookSignature(
   timestamp: string,
   secret: string
 ): boolean {
-  const expected = createHmac("sha256", secret)
-    .update(`${timestamp}.${payload}`)
+  if (
+    typeof payload !== "string" ||
+    typeof signature !== "string" ||
+    typeof timestamp !== "string" ||
+    typeof secret !== "string"
+  ) {
+    return false;
+  }
+  return safeEqual(signature, hexSignature(payload, timestamp, secret));
+}
+
+/** `sha256=` plus the hex HMAC-SHA256 of `"<timestamp>.<payload>"`, keyed by `secret` as text. */
+function hexSignature(
+  payload: string | Uint8Array,
+  timestamp: string,
+  secret: string
+): string {
+  const digest = createHmac("sha256", secret)
+    .update(`${timestamp}.`)
+    .update(payload)
     .digest("hex");
-  const expectedSignature = `sha256=${expected}`;
-  if (signature.length !== expectedSignature.length) return false;
-  return timingSafeEqual(
-    Buffer.from(signature, "utf8"),
-    Buffer.from(expectedSignature, "utf8")
+  return `sha256=${digest}`;
+}
+
+/** Compares two strings by their UTF-8 bytes in constant time. Never throws. */
+function safeEqual(received: string, expected: string): boolean {
+  const a = Buffer.from(received, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/** One header value, or `undefined` when it is missing, empty or sent more than once. */
+function singleHeader(value: WebhookHeaderValue): string | undefined {
+  const text = Array.isArray(value) ? (value.length === 1 ? value[0] : undefined) : value;
+  return typeof text === "string" && text !== "" ? text : undefined;
+}
+
+/** The Standard Webhooks key: the secret, without any `whsec_` prefix, base64-decoded. */
+function standardWebhookKey(secret: string): Buffer | undefined {
+  const raw = secret.startsWith("whsec_") ? secret.slice(6) : secret;
+  if (!raw || raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) {
+    return undefined;
+  }
+  const key = Buffer.from(raw, "base64");
+  return key.length > 0 ? key : undefined;
+}
+
+/**
+ * Verify the signature of a Monitor webhook.
+ *
+ * Every Monitor webhook carries two signatures over the same raw body; checking
+ * either one is enough:
+ * - **Standard Webhooks** (`webhook-id`, `webhook-timestamp`, `webhook-signature`):
+ *   pass `options.webhookId`. The signature header holds one or more
+ *   space-separated `v1,<base64>` values, each an HMAC-SHA256 over
+ *   `"<webhook-id>.<timestamp>.<raw body>"` keyed by the base64-decoded
+ *   `webhook_secret` (with or without a `whsec_` prefix).
+ * - **Valyu headers** (`X-Valyu-Signature`, `X-Valyu-Timestamp`): leave
+ *   `webhookId` out. The signature is `sha256=` plus the hex HMAC-SHA256 of
+ *   `"<timestamp>.<raw body>"` keyed by `webhook_secret`.
+ *
+ * Header values can be passed straight from `req.headers[...]` (a string, a
+ * list or nothing) or from `headers.get(...)`. Pass the raw request body, not
+ * parsed JSON. A timestamp more than `toleranceSeconds` from now (default 300)
+ * is rejected, which stops a captured request being replayed later; pass
+ * `null` to skip that check.
+ *
+ * Returns `false`, and never throws, for a missing or malformed header, a
+ * wrong signature, a secret that is not valid base64 (Standard Webhooks only)
+ * or a stale timestamp.
+ *
+ * @param payload - Raw request body (string or bytes)
+ * @param signature - `webhook-signature` or `X-Valyu-Signature` header value
+ * @param timestamp - `webhook-timestamp` or `X-Valyu-Timestamp` header value (seconds since the epoch)
+ * @param secret - The monitor's `webhook_secret`
+ * @param options.webhookId - `webhook-id` header value, to verify the Standard Webhooks signature
+ * @param options.toleranceSeconds - How far the timestamp may be from now, or `null` for no check
+ * @param options.now - The current time in seconds, for tests
+ */
+export function verifyMonitorWebhookSignature(
+  payload: string | Uint8Array,
+  signature: WebhookHeaderValue,
+  timestamp: WebhookHeaderValue,
+  secret: string,
+  options: MonitorWebhookVerifyOptions = {}
+): boolean {
+  try {
+    if (typeof payload !== "string" && !(payload instanceof Uint8Array)) return false;
+    if (typeof secret !== "string" || secret === "") return false;
+    const ts = singleHeader(timestamp);
+    if (ts === undefined || !/^\d{1,15}$/.test(ts)) return false;
+    const tolerance =
+      options.toleranceSeconds === undefined ? 300 : options.toleranceSeconds;
+    if (tolerance !== null) {
+      const now = options.now ?? Date.now() / 1000;
+      // Written so that a NaN tolerance or clock fails closed.
+      if (!(Math.abs(now - Number(ts)) <= tolerance)) return false;
+    }
+
+    if (options.webhookId !== undefined) {
+      const webhookId = singleHeader(options.webhookId);
+      const header = Array.isArray(signature) ? signature.join(" ") : signature;
+      const key = standardWebhookKey(secret);
+      if (webhookId === undefined || typeof header !== "string" || !key) return false;
+      const expected = `v1,${createHmac("sha256", key)
+        .update(`${webhookId}.${ts}.`)
+        .update(payload)
+        .digest("base64")}`;
+      return header
+        .split(" ")
+        .some((candidate) => candidate !== "" && safeEqual(candidate, expected));
+    }
+
+    const header = singleHeader(signature);
+    if (header === undefined) return false;
+    return safeEqual(header, hexSignature(payload, ts, secret));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verify a Monitor webhook in one line from the raw body, the request headers
+ * and the monitor's `webhook_secret`:
+ *
+ * ```ts
+ * verifyMonitorWebhook(rawBody, req.headers, webhookSecret);
+ * ```
+ *
+ * `headers` can be Node's `req.headers` (a plain object, any key case) or a
+ * Web `Headers` object. Checks the Standard Webhooks signature
+ * (`webhook-id`, `webhook-timestamp`, `webhook-signature`) and, if that is
+ * absent or does not verify, the Valyu signature (`X-Valyu-Signature`,
+ * `X-Valyu-Timestamp`). Returns `false`, and never throws, for any input it
+ * cannot verify, including a missing `headers` object.
+ */
+export function verifyMonitorWebhook(
+  payload: string | Uint8Array,
+  headers:
+    | Record<string, WebhookHeaderValue>
+    | { get(name: string): string | null }
+    | null
+    | undefined,
+  secret: string,
+  options: { toleranceSeconds?: number | null; now?: number } = {}
+): boolean {
+  try {
+    if (headers === null || typeof headers !== "object") return false;
+    const getHeader = (name: string): WebhookHeaderValue => {
+      if (typeof (headers as { get?: unknown }).get === "function") {
+        return (headers as { get(n: string): string | null }).get(name);
+      }
+      for (const [key, value] of Object.entries(headers as Record<string, WebhookHeaderValue>)) {
+        if (key.toLowerCase() === name) return value;
+      }
+      return undefined;
+    };
+
+    const webhookId = getHeader("webhook-id");
+    if (
+      webhookId != null &&
+      verifyMonitorWebhookSignature(
+        payload,
+        getHeader("webhook-signature"),
+        getHeader("webhook-timestamp"),
+        secret,
+        { ...options, webhookId }
+      )
+    ) {
+      return true;
+    }
+    return verifyMonitorWebhookSignature(
+      payload,
+      getHeader("x-valyu-signature"),
+      getHeader("x-valyu-timestamp"),
+      secret,
+      options
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The failure shape of a Monitor call. The API answers with an RFC 9457
+ * problem (`code`, `detail`, `hint`, `retryable`, `instance`, and sometimes
+ * `field_errors` and `recovery`); the gateway's own 401 and 403 carry only
+ * `message` or `error`. `error` stays the one readable string, as on every
+ * other namespace, and the rest is kept so a caller can branch on `code`.
+ * `httpStatus` is the HTTP status, as on the workflows and edit errors.
+ */
+function monitorFailure(e: any): MonitorErrorResponse {
+  const data = e?.response?.data;
+  const body: Record<string, any> = data && typeof data === "object" ? data : {};
+  const text = String(body.detail || body.message || body.error || e?.message || "Request failed");
+  const hint = typeof body.hint === "string" && body.hint ? body.hint : "";
+  const joiner = /[.!?]$/.test(text) ? " " : ". ";
+  const out: MonitorErrorResponse = { success: false, error: hint ? `${text}${joiner}${hint}` : text };
+  if (typeof body.code === "string") out.code = body.code;
+  if (typeof e?.response?.status === "number") out.httpStatus = e.response.status;
+  if (typeof body.hint === "string") out.hint = body.hint;
+  if (typeof body.retryable === "boolean") out.retryable = body.retryable;
+  const requestId = body.instance || e?.response?.headers?.["x-valyu-tx-id"];
+  if (typeof requestId === "string") out.requestId = requestId;
+  if (Array.isArray(body.field_errors)) out.fieldErrors = body.field_errors;
+  if (body.recovery && typeof body.recovery === "object") out.recovery = body.recovery;
+  const rateLimit = rateLimitDetailFromCatch(e);
+  if (rateLimit) out.rateLimit = rateLimit;
+  return out;
+}
+
+const MONITOR_OPTION_KEYS = [
+  "query", "name", "sources", "active", "webhookUrl", "pauseAt",
+  "emailAlerts", "emailRecipients", "digest", "deepResearch", "extract",
+];
+const MONITOR_DIGEST_KEYS = ["every", "at", "timezone", "days"];
+const MONITOR_DEEP_RESEARCH_KEYS = ["mode", "query", "settings"];
+
+/**
+ * A failure for the first key of `options` the SDK does not know, so a
+ * misspelt or snake_case key (`monitor_id`, `webhook_url`) is refused
+ * instead of silently dropped. `null` when every key is known.
+ */
+function unknownMonitorOption(
+  options: unknown,
+  known: readonly string[],
+  prefix = ""
+): MonitorErrorResponse | null {
+  if (!options || typeof options !== "object") return null;
+  const unknown = Object.keys(options).find((key) => !known.includes(key));
+  if (unknown === undefined) return null;
+  const camel = unknown.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
+  const advice = known.includes(camel)
+    ? `Did you mean \`${prefix}${camel}\`?`
+    : `Known options: ${known.map((key) => prefix + key).join(", ")}.`;
+  return { success: false, error: `Unknown option \`${prefix}${unknown}\`. ${advice}` };
+}
+
+/** The unknown-key failure of a monitor create or update, checking `digest` and `deepResearch` too. */
+function unknownMonitorPayloadOption(
+  options: MonitorCreateOptions | MonitorUpdateOptions
+): MonitorErrorResponse | null {
+  return (
+    unknownMonitorOption(options, MONITOR_OPTION_KEYS) ||
+    unknownMonitorOption(options?.digest, MONITOR_DIGEST_KEYS, "digest.") ||
+    unknownMonitorOption(options?.deepResearch, MONITOR_DEEP_RESEARCH_KEYS, "deepResearch.")
   );
+}
+
+/**
+ * A `digest` or `deep_research` object the API takes: `null` stays `null`
+ * (the feature off) and only the keys that are set are sent.
+ */
+function monitorFeaturePayload(
+  options: object | null,
+  keys: readonly string[]
+): Record<string, unknown> | null {
+  if (options === null) return null;
+  const source = options as Record<string, unknown>;
+  const body: Record<string, unknown> = {};
+  for (const key of keys) {
+    if (source[key] !== undefined) body[key] = source[key];
+  }
+  return body;
+}
+
+/** The body of a monitor create or update, from the SDK's camelCase options. */
+function monitorPayload(
+  options: MonitorCreateOptions | MonitorUpdateOptions
+): Record<string, any> {
+  const body: Record<string, any> = {};
+  if (options.query !== undefined) body.query = options.query;
+  if (options.name !== undefined) body.name = options.name;
+  if (options.sources !== undefined) body.sources = options.sources;
+  if (options.active !== undefined) body.active = options.active;
+  if (options.webhookUrl !== undefined) body.webhook_url = options.webhookUrl;
+  if (options.pauseAt !== undefined) body.pause_at = options.pauseAt;
+  if (options.emailAlerts !== undefined) body.email_alerts = options.emailAlerts;
+  if (options.emailRecipients !== undefined) body.email_recipients = options.emailRecipients;
+  if (options.digest !== undefined) {
+    body.digest = monitorFeaturePayload(options.digest, MONITOR_DIGEST_KEYS);
+  }
+  if (options.deepResearch !== undefined) {
+    body.deep_research = monitorFeaturePayload(options.deepResearch, MONITOR_DEEP_RESEARCH_KEYS);
+  }
+  if (options.extract !== undefined) body.extract = options.extract;
+  return body;
 }
 
 /**
@@ -523,6 +850,22 @@ function apiErrorMessage(e: any): string {
 
   if (!details.length) return String(summary);
   return `${summary}: ${details.join("; ")}`;
+}
+
+/** The headers of a workflow answer that the SDK passes on: `Idempotent-Replayed`, `Retry-After` (seconds) and `ETag`. */
+function workflowResponseMeta(headers: any): { idempotentReplayed?: boolean; retryAfter?: number; etag?: string } {
+  const out: { idempotentReplayed?: boolean; retryAfter?: number; etag?: string } = {};
+  if (!headers) return out;
+  const read = (name: string): string | undefined => {
+    const v = typeof headers.get === "function" ? headers.get(name) : headers[name] ?? headers[name.toLowerCase()];
+    return v === undefined || v === null ? undefined : String(v);
+  };
+  if (read("idempotent-replayed")?.toLowerCase() === "true") out.idempotentReplayed = true;
+  const retry = read("retry-after");
+  if (retry !== undefined && retry.trim() !== "" && Number.isFinite(Number(retry))) out.retryAfter = Number(retry);
+  const etag = read("etag");
+  if (etag) out.etag = etag;
+  return out;
 }
 
 /**
@@ -841,6 +1184,27 @@ export class Valyu {
       share: (name: string, options: WorkflowShareOptions) => Promise<WorkflowApiResult<{ name: string; shared_with: string[]; forkable: boolean }>>;
       delete: (name: string) => Promise<WorkflowApiResult<{ name: string; deleted: boolean; deleted_at: string; versions: number }>>;
       programs: () => Promise<WorkflowApiResult<{ programs: any[] }>>;
+      /** List definitions with paging (`GET /workflows/definitions`). The list key is `definitions`; `next_cursor` is always present and is `null` on the last page. Pass it as `cursor` for the next page. */
+      listPage: (options?: WorkflowDefinitionListPageOptions) => Promise<WorkflowApiResult<{ definitions: WorkflowDefinitionListItem[]; next_cursor: string | null }>>;
+      /** List the versions of one name, oldest first, with paging (`GET /workflows/definitions/{name}/versions`). Without `limit`, every version. */
+      versionsPage: (name: string, options?: WorkflowDefinitionVersionsPageOptions) => Promise<WorkflowApiResult<{ versions: any[]; next_cursor: string | null }>>;
+      /** Copy a shipped definition, or one that another organisation shares as forkable, into your organisation (`POST /workflows/definitions/{name}/fork`). `name` is the source. The answer is the answer of a save. */
+      forkFrom: (name: string, options?: WorkflowDefinitionForkFromOptions) => Promise<WorkflowApiResult<Record<string, any>>>;
+      /** Free preview of the monitor triggers of a definition, or of a saved name and version (`POST /workflows/definitions/validate/triggers`). */
+      validateTriggers: (options: WorkflowTriggerPreviewOptions) => Promise<WorkflowApiResult<WorkflowTriggerPreview>>;
+      /** The same operations as above, on the canonical `/workflows/definitions...` paths. The names match the Python SDK (`definitions.canonical`). */
+      canonical: {
+        list: (options?: WorkflowDefinitionListPageOptions) => Promise<WorkflowApiResult<{ definitions: WorkflowDefinitionListItem[]; next_cursor: string | null }>>;
+        get: (name: string, options?: WorkflowDefinitionGetOptions) => Promise<WorkflowApiResult<Record<string, any>>>;
+        versions: (name: string, options?: WorkflowDefinitionVersionsPageOptions) => Promise<WorkflowApiResult<{ versions: any[]; next_cursor: string | null }>>;
+        save: (definition: WorkflowDefinition, options?: WorkflowDefinitionSaveOptions) => Promise<WorkflowApiResult<Record<string, any>>>;
+        validate: (definition: WorkflowDefinition) => Promise<WorkflowApiResult<{ ok: boolean; digest: string | null; errors: WorkflowIssue[]; warnings: WorkflowIssue[]; graph: Record<string, any> | null }>>;
+        validateTriggers: (options: WorkflowTriggerPreviewOptions) => Promise<WorkflowApiResult<WorkflowTriggerPreview>>;
+        setLayout: (name: string, options: WorkflowLayoutOptions) => Promise<WorkflowApiResult<Record<string, any>>>;
+        share: (name: string, options: WorkflowShareOptions) => Promise<WorkflowApiResult<{ name: string; shared_with: string[]; forkable: boolean }>>;
+        delete: (name: string, options?: { ownerOrg?: string }) => Promise<WorkflowApiResult<{ id: string; name: string; deleted: boolean; deleted_at: string; versions: number }>>;
+        fork: (name: string, options?: WorkflowDefinitionForkFromOptions) => Promise<WorkflowApiResult<Record<string, any>>>;
+      };
     };
     /** Runs of graph workflows. */
     runs: {
@@ -849,26 +1213,118 @@ export class Valyu {
       /** Price range for a run. It creates nothing and accepts partial inputs. */
       estimate: (options: Omit<WorkflowRunOptions, "idempotencyKey" | "webhookUrl">) => Promise<WorkflowApiResult<{ estimate: WorkflowEstimate; consents_needed: string[]; [key: string]: any }>>;
       /** Read a run. `status` is queued, running, awaiting_input, completed, failed or cancelled. `pending_checkpoints` lists each checkpoint that waits for you. */
-      get: (runId: string) => Promise<WorkflowApiResult<WorkflowRun>>;
+      get: (runId: string, options?: WorkflowRunGetOptions) => Promise<WorkflowApiResult<WorkflowRun>>;
       /** Poll `get` until the run ends, or until it waits at a checkpoint. After `timeoutMs` it returns the last response: read `status`. */
       wait: (runId: string, options?: WorkflowWaitOptions) => Promise<WorkflowApiResult<WorkflowRun>>;
       list: (options?: WorkflowRunListOptions) => Promise<WorkflowApiResult<{ runs: WorkflowRunSummary[]; next_cursor: string | null }>>;
       cancel: (runId: string) => Promise<WorkflowApiResult<WorkflowRun>>;
-      /** Retry failed steps or items. This reserves spend. */
+      /** Retry failed steps or items. This reserves spend. With `idempotencyKey`, the same key and request starts nothing and answers the run as it is (`idempotentReplayed: true`). */
       retry: (runId: string, options?: WorkflowRetryOptions) => Promise<WorkflowApiResult<WorkflowRun>>;
+      /** Free. Show which steps a fork of a finished run would reuse and which it would run again. It creates nothing and has no price. */
+      forkPreview: (runId: string, options?: WorkflowForkRunOptions) => Promise<WorkflowApiResult<WorkflowForkPreview>>;
+      /** Create a new run that reuses the finished steps of `runId` and runs the others. This reserves spend for the steps that run again only. */
+      fork: (runId: string, options?: WorkflowForkRunOptions) => Promise<WorkflowApiResult<Record<string, any>>>;
+      /** Delete a finished run (completed, failed or cancelled). A 202 answer (`pending: true`) means the clean-up goes on: call again after `retry_after` seconds (also `retryAfter`). */
+      delete: (runId: string) => Promise<WorkflowApiResult<WorkflowRunDeleteResult>>;
+      /** Read what a verify step did: the report versions, the corrections and the open questions. */
+      findings: (runId: string, stepId: string) => Promise<WorkflowApiResult<WorkflowStepFindings>>;
+      /** Find the run and step of a task that a run made. */
+      findTask: (taskId: string) => Promise<WorkflowApiResult<WorkflowTaskLocation>>;
+      /** Read the public link state of a run. */
+      getShare: (runId: string) => Promise<WorkflowApiResult<WorkflowRunShare>>;
+      /** Turn the public read-only link of a run on or off. */
+      setShare: (runId: string, options: { public: boolean }) => Promise<WorkflowApiResult<WorkflowRunShare>>;
       stepData: (runId: string, stepId: string, options?: { item?: string }) => Promise<WorkflowApiResult<{ data: any }>>;
       stepReport: (runId: string, stepId: string, options?: { item?: string; version?: number }) => Promise<WorkflowApiResult<Record<string, any>>>;
       stepItems: (runId: string, stepId: string, options?: { limit?: number; cursor?: string }) => Promise<WorkflowApiResult<{ items: any[]; total: number; next_cursor: string | null }>>;
-      getCheckpoint: (runId: string, checkpointId: string) => Promise<WorkflowApiResult<Record<string, any>>>;
+      getCheckpoint: (runId: string, checkpointId: string) => Promise<WorkflowApiResult<WorkflowCheckpoint>>;
       approveCheckpoint: (runId: string, checkpointId: string, options: WorkflowCheckpointApproveOptions) => Promise<WorkflowApiResult<WorkflowRun & { versions: any; warnings: any[] }>>;
       /** Download the file that an output step built. */
       downloadOutput: (runId: string, stepId: string) => Promise<WorkflowApiResult<{ data: Buffer; contentType: string | null; filename: string | null }>>;
+    };
+    /** Schedules: run a saved workflow version with fixed inputs on a cadence. */
+    schedules: {
+      /** The next 5 fire times of a trigger. It saves nothing. */
+      preview: (options: { trigger: WorkflowScheduleTrigger }) => Promise<WorkflowApiResult<{ trigger: WorkflowScheduleTrigger; next_fires: string[] }>>;
+      /** Create a schedule. A step that needs `allowPublish` or `allowUltrasearch` needs the consent here. With `idempotencyKey`, the same key and request answers the schedule again (`idempotentReplayed: true`). */
+      create: (options: WorkflowScheduleCreateOptions) => Promise<WorkflowApiResult<WorkflowSchedule>>;
+      /** List your schedules, newest first. Follow `next_cursor`. */
+      list: (options?: WorkflowScheduleListOptions) => Promise<WorkflowApiResult<{ schedules: WorkflowSchedule[]; next_cursor?: string | null }>>;
+      get: (scheduleId: string) => Promise<WorkflowApiResult<WorkflowSchedule>>;
+      update: (scheduleId: string, options: WorkflowScheduleUpdateOptions) => Promise<WorkflowApiResult<WorkflowSchedule>>;
+      pause: (scheduleId: string) => Promise<WorkflowApiResult<WorkflowSchedule>>;
+      /** Resume a paused schedule. The API checks the version, the inputs and the consents again. */
+      resume: (scheduleId: string) => Promise<WorkflowApiResult<WorkflowSchedule>>;
+      /** Start one run now. This reserves spend. The timing of the schedule does not change. */
+      runNow: (scheduleId: string, options?: { idempotencyKey?: string }) => Promise<WorkflowApiResult<{ run_id: string; schedule: WorkflowSchedule }>>;
+      delete: (scheduleId: string) => Promise<WorkflowApiResult<{ id: string; deleted: boolean }>>;
+    };
+    /** Monitor triggers: turn the triggers of a saved workflow on and off, read the matches, run a test. Every method after `create` takes the activation `id`. */
+    activations: {
+      /** List the monitor triggers of your organisation, with `monitors_used` and `monitors_limit`. Follow `next_cursor`. */
+      list: (options?: WorkflowActivationListOptions) => Promise<WorkflowApiResult<{ activations: WorkflowActivation[]; monitors_used?: number; monitors_limit?: number; next_cursor?: string | null }>>;
+      /** Create the trigger of a saved workflow (`workflow` is the name) and turn it on (`enabled: false` saves it off). It needs a subscription plan and an API key with no budget cap. With `idempotencyKey`, the same key and request answers the activation again (`idempotentReplayed: true`). */
+      create: (options: WorkflowActivationCreateOptions) => Promise<WorkflowApiResult<WorkflowActivation>>;
+      get: (id: string, options?: { ownerOrg?: string }) => Promise<WorkflowApiResult<WorkflowActivation>>;
+      /** Move to another version, set or clear the daily cap, or change the run options. Send only what changes. */
+      update: (id: string, options: WorkflowActivationUpdateOptions) => Promise<WorkflowApiResult<WorkflowActivation>>;
+      /** Delete the trigger and its monitors. Past runs stay. */
+      delete: (id: string, options?: { ownerOrg?: string }) => Promise<WorkflowApiResult<{ id: string; deleted: boolean; deleted_at?: string }>>;
+      /** Turn the trigger on. After an automatic pause, this starts the counts again. */
+      on: (id: string, options?: { ownerOrg?: string }) => Promise<WorkflowApiResult<WorkflowActivation>>;
+      off: (id: string, options?: { ownerOrg?: string }) => Promise<WorkflowApiResult<WorkflowActivation>>;
+      /** Pause the trigger. Matching stops like `off`; `status` is `paused` and `pause_reason` says the owner paused it. `resume` or `on` turns it on again. */
+      pause: (id: string, options?: { ownerOrg?: string }) => Promise<WorkflowApiResult<WorkflowActivation>>;
+      /** Resume a paused or off trigger: the same as `on` (the same checks, plan and consents). */
+      resume: (id: string, options?: { ownerOrg?: string }) => Promise<WorkflowApiResult<WorkflowActivation>>;
+      /** Free. The trigger blocks that a move to `version` would add, change, remove or keep. */
+      diff: (id: string, version: number, options?: { ownerOrg?: string }) => Promise<WorkflowApiResult<{ workflow: { name: string; version: number }; diff: WorkflowBlockDiff }>>;
+      /** The matches of the last 14 days, newest first. */
+      events: (id: string, options?: WorkflowActivationEventsOptions) => Promise<WorkflowApiResult<{ events: WorkflowActivationEvent[]; next_cursor?: string | null }>>;
+      /** Start ONE REAL, PAID run from a sample. `confirm: true` is required. A test run does not count toward the daily cap. With `idempotencyKey`, a repeat answers the same run; this route sends no `Idempotent-Replayed` header, so `idempotentReplayed` is not set. */
+      test: (id: string, options: WorkflowActivationTestOptions) => Promise<WorkflowApiResult<{ run_id: string; activation: WorkflowActivation }>>;
+      /** Free. Check the trigger blocks of a definition, or of a saved name and version. Same route as `definitions.validateTriggers`. */
+      previewTriggers: (options: WorkflowTriggerPreviewOptions) => Promise<WorkflowApiResult<WorkflowTriggerPreview>>;
     };
     uploads: {
       /** Sign an upload URL for a large file input. */
       sign: (options: WorkflowUploadSignOptions) => Promise<WorkflowApiResult<{ upload_id: string; url: string; method: string; headers: Record<string, string>; expires_at: string }>>;
       /** Sign an upload, send the bytes, and return the `upload_id`. Use `{ upload_id }` as the input value in `runs.start()`. */
       upload: (options: WorkflowUploadOptions) => Promise<WorkflowApiResult<{ upload_id: string }>>;
+    };
+  };
+
+  // Monitor API namespace
+  public monitor: {
+    create: (options: MonitorCreateOptions) => Promise<MonitorResponse>;
+    list: (options?: MonitorListOptions) => Promise<MonitorListResponse>;
+    get: (monitorId: string) => Promise<MonitorResponse>;
+    update: (
+      monitorId: string,
+      options: MonitorUpdateOptions
+    ) => Promise<MonitorResponse>;
+    delete: (monitorId: string) => Promise<MonitorDeleteResponse>;
+    /** Shorthand for `update(id, { active: false })`. */
+    pause: (monitorId: string) => Promise<MonitorResponse>;
+    /** Shorthand for `update(id, { active: true })`. */
+    resume: (monitorId: string) => Promise<MonitorResponse>;
+    testWebhook: (monitorId: string) => Promise<MonitorWebhookTestResponse>;
+    rotateWebhookSecret: (monitorId: string) => Promise<MonitorResponse>;
+    alerts: {
+      list: (options?: MonitorAlertsListOptions) => Promise<MonitorAlertsListResponse>;
+      get: (alertId: string) => Promise<MonitorAlertResponse>;
+    };
+    feedback: {
+      submit: (
+        alertId: string,
+        options: MonitorFeedbackOptions
+      ) => Promise<MonitorFeedbackResponse>;
+      get: (alertId: string) => Promise<MonitorFeedbackResponse>;
+      delete: (alertId: string) => Promise<MonitorFeedbackDeleteResponse>;
+      list: (
+        monitorId: string,
+        options?: MonitorFeedbackListOptions
+      ) => Promise<MonitorFeedbackListResponse>;
     };
   };
 
@@ -978,15 +1434,38 @@ export class Valyu {
         share: (name, o) => this._wf("PUT", `/workflows/${encodeURIComponent(name)}/sharing`, { body: { orgs: o.orgs, ...(o.forkable !== undefined ? { forkable: o.forkable } : {}) } }),
         delete: (name) => this._wf("DELETE", `/workflows/${encodeURIComponent(name)}`),
         programs: () => this._wf("GET", "/workflows/programs"),
+        listPage: (o = {}) => this._wf("GET", "/workflows/definitions", { query: { q: o.q, scope: o.scope, owner_org: o.ownerOrg, limit: o.limit, cursor: o.cursor } }),
+        versionsPage: (name, o = {}) => this._wf("GET", `/workflows/definitions/${encodeURIComponent(name)}/versions`, { query: { owner_org: o.ownerOrg, limit: o.limit, cursor: o.cursor } }),
+        forkFrom: (name, o = {}) => this._wf("POST", `/workflows/definitions/${encodeURIComponent(name)}/fork`, { body: { ...(o.ownerOrg !== undefined ? { owner_org: o.ownerOrg } : {}), ...(o.version !== undefined ? { version: o.version } : {}), ...(o.newName !== undefined ? { new_name: o.newName } : {}) } }),
+        validateTriggers: (o) => this._wf("POST", "/workflows/definitions/validate/triggers", { body: this._wfTriggerPreviewBody(o) }),
+        canonical: {
+          list: (o = {}) => this._wf("GET", "/workflows/definitions", { query: { q: o.q, scope: o.scope, owner_org: o.ownerOrg, limit: o.limit, cursor: o.cursor } }),
+          get: (name, o = {}) => this._wf("GET", `/workflows/definitions/${encodeURIComponent(name)}`, { query: { version: o.version, owner_org: o.ownerOrg } }),
+          versions: (name, o = {}) => this._wf("GET", `/workflows/definitions/${encodeURIComponent(name)}/versions`, { query: { owner_org: o.ownerOrg, limit: o.limit, cursor: o.cursor } }),
+          save: (definition, o = {}) => this._wf("POST", "/workflows/definitions", { body: { definition, ...(o.baseVersion !== undefined ? { base_version: o.baseVersion } : {}), ...(o.layout !== undefined ? { layout: o.layout } : {}) } }),
+          validate: (definition) => this._wf("POST", "/workflows/definitions/validate", { body: { definition } }),
+          validateTriggers: (o) => this._wf("POST", "/workflows/definitions/validate/triggers", { body: this._wfTriggerPreviewBody(o) }),
+          setLayout: (name, o) => this._wf("PUT", `/workflows/definitions/${encodeURIComponent(name)}/layout`, { body: { layout: o.layout, ...(o.version !== undefined ? { version: o.version } : {}) } }),
+          share: (name, o) => this._wf("PUT", `/workflows/definitions/${encodeURIComponent(name)}/sharing`, { body: { orgs: o.orgs, ...(o.forkable !== undefined ? { forkable: o.forkable } : {}) } }),
+          delete: (name, o = {}) => this._wf("DELETE", `/workflows/definitions/${encodeURIComponent(name)}`, { query: { owner_org: o.ownerOrg } }),
+          fork: (name, o = {}) => this._wf("POST", `/workflows/definitions/${encodeURIComponent(name)}/fork`, { body: { ...(o.ownerOrg !== undefined ? { owner_org: o.ownerOrg } : {}), ...(o.version !== undefined ? { version: o.version } : {}), ...(o.newName !== undefined ? { new_name: o.newName } : {}) } }),
+        },
       },
       runs: {
         start: (o) => this._wf("POST", "/workflows/runs", { body: this._wfRunBody(o), idempotencyKey: o.idempotencyKey }),
         estimate: (o) => this._wf("POST", "/workflows/runs/estimate", { body: this._wfRunBody(o as WorkflowRunOptions) }),
-        get: (runId) => this._wf("GET", `/workflows/runs/${encodeURIComponent(runId)}`),
+        get: (runId, o = {}) => this._wf("GET", `/workflows/runs/${encodeURIComponent(runId)}`, { ifNoneMatch: o.ifNoneMatch }),
         wait: (runId, o = {}) => this._wfWait(runId, o),
-        list: (o = {}) => this._wf("GET", "/workflows/runs", { query: { limit: o.limit, cursor: o.cursor, status: o.status, workflow: o.workflow, q: o.q } }),
+        list: (o = {}) => this._wf("GET", "/workflows/runs", { query: { limit: o.limit, cursor: o.cursor, status: o.status, workflow: o.workflow, q: o.q, terminal: o.terminal ? "true" : undefined } }),
         cancel: (runId) => this._wf("POST", `/workflows/runs/${encodeURIComponent(runId)}/cancel`, { body: {} }),
-        retry: (runId, o = {}) => this._wf("POST", `/workflows/runs/${encodeURIComponent(runId)}/retry`, { body: { ...(o.steps !== undefined ? { steps: o.steps } : {}), ...(o.items !== undefined ? { items: o.items } : {}) } }),
+        retry: (runId, o = {}) => this._wf("POST", `/workflows/runs/${encodeURIComponent(runId)}/retry`, { body: { ...(o.steps !== undefined ? { steps: o.steps } : {}), ...(o.items !== undefined ? { items: o.items } : {}) }, idempotencyKey: o.idempotencyKey }),
+        forkPreview: (runId, o = {}) => this._wf("POST", `/workflows/runs/${encodeURIComponent(runId)}/fork-preview`, { body: this._wfForkBody(o) }),
+        fork: (runId, o = {}) => this._wf("POST", `/workflows/runs/${encodeURIComponent(runId)}/fork`, { body: this._wfForkBody(o), idempotencyKey: o.idempotencyKey }),
+        delete: (runId) => this._wf("DELETE", `/workflows/runs/${encodeURIComponent(runId)}`),
+        findings: (runId, stepId) => this._wf("GET", `/workflows/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/findings`),
+        findTask: (taskId) => this._wf("GET", `/workflows/tasks/${encodeURIComponent(taskId)}`),
+        getShare: (runId) => this._wf("GET", `/workflows/runs/${encodeURIComponent(runId)}/share`),
+        setShare: (runId, o) => this._wf("PUT", `/workflows/runs/${encodeURIComponent(runId)}/share`, { body: { public: o.public } }),
         // The route answers with the stored object itself: it is kept under `data`.
         stepData: (runId, stepId, o = {}) => this._wf("GET", `/workflows/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/data`, { query: { item: o.item }, raw: true }),
         stepReport: (runId, stepId, o = {}) => this._wf("GET", `/workflows/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/report`, { query: { item: o.item, version: o.version } }),
@@ -995,9 +1474,62 @@ export class Valyu {
         approveCheckpoint: (runId, cid, o) => this._wf("POST", `/workflows/runs/${encodeURIComponent(runId)}/checkpoints/${encodeURIComponent(cid)}/confirm`, { body: this._wfConfirmBody(o) }),
         downloadOutput: (runId, stepId) => this._wfDownload(`/workflows/runs/${encodeURIComponent(runId)}/outputs/${encodeURIComponent(stepId)}`),
       },
+      schedules: {
+        preview: (o) => this._wf("POST", "/workflows/schedules/preview", { body: { trigger: o.trigger } }),
+        create: (o) => this._wf("POST", "/workflows/schedules", { body: this._wfScheduleBody(o), idempotencyKey: o.idempotencyKey }),
+        list: (o = {}) => this._wf("GET", "/workflows/schedules", { query: { status: o.status, workflow: o.workflow, limit: o.limit, cursor: o.cursor } }),
+        get: (id) => this._wf("GET", `/workflows/schedules/${encodeURIComponent(id)}`),
+        update: (id, o) => this._wf("PATCH", `/workflows/schedules/${encodeURIComponent(id)}`, { body: this._wfScheduleBody(o) }),
+        pause: (id) => this._wf("POST", `/workflows/schedules/${encodeURIComponent(id)}/pause`, { body: {} }),
+        resume: (id) => this._wf("POST", `/workflows/schedules/${encodeURIComponent(id)}/resume`, { body: {} }),
+        runNow: (id, o = {}) => this._wf("POST", `/workflows/schedules/${encodeURIComponent(id)}/run-now`, { body: {}, idempotencyKey: o.idempotencyKey }),
+        delete: (id) => this._wf("DELETE", `/workflows/schedules/${encodeURIComponent(id)}`),
+      },
+      activations: {
+        list: (o = {}) => this._wf("GET", "/workflows/activations", { query: { workflow: o.workflow, status: o.status, limit: o.limit, cursor: o.cursor } }),
+        create: (o) => this._wf("POST", "/workflows/activations", { body: this._wfActivationBody(o), idempotencyKey: o.idempotencyKey }),
+        get: (id, o = {}) => this._wf("GET", this._wfActivationPath(id), { query: { owner_org: o.ownerOrg } }),
+        update: (id, o) => this._wf("PATCH", this._wfActivationPath(id), { query: { owner_org: o.ownerOrg }, body: this._wfActivationBody(o) }),
+        delete: (id, o = {}) => this._wf("DELETE", this._wfActivationPath(id), { query: { owner_org: o.ownerOrg } }),
+        on: (id, o = {}) => this._wf("POST", this._wfActivationPath(id, "/on"), { query: { owner_org: o.ownerOrg }, body: {} }),
+        off: (id, o = {}) => this._wf("POST", this._wfActivationPath(id, "/off"), { query: { owner_org: o.ownerOrg }, body: {} }),
+        pause: (id, o = {}) => this._wf("POST", this._wfActivationPath(id, "/pause"), { query: { owner_org: o.ownerOrg }, body: {} }),
+        resume: (id, o = {}) => this._wf("POST", this._wfActivationPath(id, "/resume"), { query: { owner_org: o.ownerOrg }, body: {} }),
+        diff: (id, version, o = {}) => this._wf("GET", this._wfActivationPath(id, "/diff"), { query: { version, owner_org: o.ownerOrg } }),
+        events: (id, o = {}) => this._wf("GET", this._wfActivationPath(id, "/events"), { query: { status: o.status, limit: o.limit, cursor: o.cursor, owner_org: o.ownerOrg } }),
+        test: (id, o) => this._wf("POST", this._wfActivationPath(id, "/test"), {
+          query: { owner_org: o.ownerOrg },
+          body: { sample: o.sample, confirm: o.confirm, ...(o.block !== undefined ? { block: o.block } : {}) },
+          idempotencyKey: o.idempotencyKey,
+        }),
+        previewTriggers: (o) => this._wf("POST", "/workflows/definitions/validate/triggers", { body: this._wfTriggerPreviewBody(o) }),
+      },
       uploads: {
         sign: (o) => this._wf("POST", "/workflows/uploads", { body: { filename: o.filename, media_type: o.mediaType, size: o.size } }),
         upload: (o) => this._wfUpload(o),
+      },
+    };
+
+    // Initialize Monitor namespace
+    this.monitor = {
+      create: this._monitorCreate.bind(this),
+      list: this._monitorList.bind(this),
+      get: this._monitorGet.bind(this),
+      update: this._monitorUpdate.bind(this),
+      delete: this._monitorDelete.bind(this),
+      pause: this._monitorPause.bind(this),
+      resume: this._monitorResume.bind(this),
+      testWebhook: this._monitorTestWebhook.bind(this),
+      rotateWebhookSecret: this._monitorRotateWebhookSecret.bind(this),
+      alerts: {
+        list: this._monitorAlertsList.bind(this),
+        get: this._monitorAlertsGet.bind(this),
+      },
+      feedback: {
+        submit: this._monitorFeedbackSubmit.bind(this),
+        get: this._monitorFeedbackGet.bind(this),
+        delete: this._monitorFeedbackDelete.bind(this),
+        list: this._monitorFeedbackList.bind(this),
       },
     };
   }
@@ -1006,7 +1538,7 @@ export class Valyu {
    * Validates a date bound: a bare date (YYYY-MM-DD) or a full ISO-8601 datetime.
    *
    * The API accepts a sub-day timestamp on startDate/endDate whenever
-   * historicalCache is true — that is how an intraday point-in-time cutoff is
+   * historicalCache is true - that is how an intraday point-in-time cutoff is
    * expressed, and without it a backtest can only be pinned to a whole day. This
    * validator used to accept YYYY-MM-DD only, so the SDK rejected those requests
    * before they were ever sent, and no JS caller could run a sub-day backtest.
@@ -1784,7 +2316,7 @@ export class Valyu {
    * @param options.search.excludedSources - Array of source types to exclude (e.g., ["web", "patent"])
    * @param options.search.startDate - Start date filter in ISO format (YYYY-MM-DD)
    * @param options.search.endDate - End date filter in ISO format (YYYY-MM-DD)
-   * @param options.search.historicalCache - When true and a date range is set, searches return the newest cached snapshot inside the range instead of the latest crawl. Locked for the whole research run — the agent cannot toggle it mid-research
+   * @param options.search.historicalCache - When true and a date range is set, searches return the newest cached snapshot inside the range instead of the latest crawl. Locked for the whole research run - the agent cannot toggle it mid-research
    * @param options.search.category - Category filter for search results
    */
   private async _deepresearchCreate(
@@ -1847,7 +2379,7 @@ export class Valyu {
         if (explicitMode) payload.mode = explicitMode;
         if (options.outputFormats) payload.output_formats = options.outputFormats;
 
-        // Per-run options are as valid on a workflow run as on a freeform one —
+        // Per-run options are as valid on a workflow run as on a freeform one -
         // the template only supplies the freeform fields.
         Object.assign(payload, buildSharedFields(options));
 
@@ -1890,7 +2422,7 @@ export class Valyu {
         output_formats: options.outputFormats || ["markdown"],
       };
 
-      // Freeform-only fields — a workflow template supplies these instead
+      // Freeform-only fields - a workflow template supplies these instead
       if (options.strategy) payload.strategy = options.strategy;
       if (options.researchStrategy)
         payload.research_strategy = options.researchStrategy;
@@ -1974,7 +2506,7 @@ export class Valyu {
           // A 304 we did not ask for has nothing to reuse.
           lastError = "HTTP 304 without a cached response";
         } else if (TRANSIENT_STATUS_CODES.has(response.status)) {
-          // Gateway/rate-limit/server blip — the task is unaffected.
+          // Gateway/rate-limit/server blip - the task is unaffected.
           lastError = `HTTP ${response.status}`;
         } else {
           const contentType = String(
@@ -1993,7 +2525,7 @@ export class Valyu {
           if (!isJsonObject) {
             lastError = `non-JSON/empty status response (HTTP ${response.status}, content-type: ${contentType || "none"})`;
           } else if (response.status >= 400) {
-            // Definitive error response (e.g. 4xx) — terminal, not transient.
+            // Definitive error response (e.g. 4xx) - terminal, not transient.
             return {
               status: {
                 success: false,
@@ -2017,7 +2549,7 @@ export class Valyu {
           }
         }
       } catch (e: any) {
-        // Network errors / timeouts — no HTTP response was received.
+        // Network errors / timeouts - no HTTP response was received.
         lastError = e?.message || String(e);
       }
 
@@ -2064,7 +2596,7 @@ export class Valyu {
   /**
    * Retry an axios-based call when it is rejected by a 429. A 429 means the
    * request was never accepted (and never billed), so retrying it is always
-   * safe — unlike retrying after a timeout, where it's unknown whether the
+   * safe - unlike retrying after a timeout, where it's unknown whether the
    * request landed server-side.
    *
    * Honors the body's retry_after, falling back to the Retry-After header,
@@ -2144,7 +2676,7 @@ export class Valyu {
         await this._deepresearchPollStatus(taskId);
 
       if (!status.success) {
-        // A transiently unreachable status endpoint is not a task failure —
+        // A transiently unreachable status endpoint is not a task failure -
         // keep polling within maxWaitTime, since the task may well be running
         // (or already completed) server-side.
         if (status.unreachable) {
@@ -3773,11 +4305,15 @@ export class Valyu {
     }
   }
 
-  /** One call of the graph workflow API. Failures keep the code, status, fields and details of the API error. */
+  /**
+   * One call of the graph workflow API. Failures keep the code, status, fields and details of the API error.
+   * The result also carries, when the API sent the header: `idempotentReplayed` (`Idempotent-Replayed`),
+   * `retryAfter` (`Retry-After`, in seconds) and `etag` (`ETag`).
+   */
   private async _wf(
-    method: "GET" | "POST" | "PUT" | "DELETE",
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     path: string,
-    o: { query?: Record<string, any>; body?: any; idempotencyKey?: string; raw?: boolean } = {}
+    o: { query?: Record<string, any>; body?: any; idempotencyKey?: string; ifNoneMatch?: string; raw?: boolean } = {}
   ): Promise<any> {
     try {
       const params = new URLSearchParams();
@@ -3785,20 +4321,26 @@ export class Valyu {
         if (v !== undefined && v !== null) params.append(k, String(v));
       }
       const url = `${this.baseUrl}${path}${params.toString() ? `?${params.toString()}` : ""}`;
-      const headers = o.idempotencyKey
-        ? { ...this.headers, "Idempotency-Key": o.idempotencyKey }
-        : this.headers;
-      const cfg = { headers, timeout: this.timeout };
+      const extra: Record<string, string> = {};
+      if (o.idempotencyKey) extra["Idempotency-Key"] = o.idempotencyKey;
+      if (o.ifNoneMatch) extra["If-None-Match"] = o.ifNoneMatch;
+      const headers = Object.keys(extra).length ? { ...this.headers, ...extra } : this.headers;
+      const cfg: Record<string, any> = { headers, timeout: this.timeout };
+      // A 304 answer to If-None-Match is not an error.
+      if (o.ifNoneMatch) cfg.validateStatus = (status: number) => (status >= 200 && status < 300) || status === 304;
       let response: any;
       if (method === "GET") response = await this.client.get(url, cfg);
       else if (method === "DELETE") response = await this.client.delete(url, cfg);
       else if (method === "PUT") response = await this.client.put(url, o.body ?? {}, cfg);
+      else if (method === "PATCH") response = await this.client.patch(url, o.body ?? {}, cfg);
       else response = await this.client.post(url, o.body ?? {}, cfg);
+      const meta = workflowResponseMeta(response?.headers);
+      if (response?.status === 304) return { success: true, notModified: true, ...meta };
       const data = response.data;
       if (data !== null && typeof data === "object" && !Array.isArray(data)) {
-        return o.raw ? { success: true, data } : { success: true, ...data };
+        return o.raw ? { success: true, data, ...meta } : { success: true, ...data, ...meta };
       }
-      return { success: true, data };
+      return { success: true, data, ...meta };
     } catch (e: any) {
       const data = e?.response?.data;
       const out: Record<string, any> = {
@@ -3809,8 +4351,50 @@ export class Valyu {
       if (e?.response?.status !== undefined) out.httpStatus = e.response.status;
       if (Array.isArray(data?.fields)) out.fields = data.fields;
       if (data?.details && typeof data.details === "object") out.details = data.details;
+      const retryAfter = workflowResponseMeta(e?.response?.headers).retryAfter;
+      if (retryAfter !== undefined) out.retryAfter = retryAfter;
       return out;
     }
+  }
+
+  /** The path of the activation routes of one activation id. */
+  private _wfActivationPath(id: string, tail = ""): string {
+    return `/workflows/activations/${encodeURIComponent(id)}${tail}`;
+  }
+
+  /** The body of a trigger preview: a definition, or a saved name and version. */
+  private _wfTriggerPreviewBody(o: WorkflowTriggerPreviewOptions): Record<string, any> {
+    return {
+      ...(o.definition !== undefined ? { definition: o.definition } : {}),
+      ...(o.name !== undefined ? { name: o.name } : {}),
+      ...(o.version !== undefined ? { version: o.version } : {}),
+    };
+  }
+
+  /** The body of a fork and of a fork preview. A field that you leave out is not sent. */
+  private _wfForkBody(o: WorkflowForkRunOptions): Record<string, any> {
+    const body = this._wfRunBody(o as WorkflowRunOptions);
+    if (o.workflow === undefined) delete body.workflow;
+    if (o.forceRerun !== undefined) body.force_rerun = o.forceRerun;
+    if (o.review !== undefined) body.review = o.review;
+    if (o.planDigest !== undefined) body.plan_digest = o.planDigest;
+    return body;
+  }
+
+  /** The body of activation create and update. A field that you leave out is not sent. `dailyCap: null` and `webhookUrl: null` are sent as null. */
+  private _wfActivationBody(o: WorkflowActivationCreateOptions | WorkflowActivationUpdateOptions): Record<string, any> {
+    const body: Record<string, any> = {};
+    if ("workflow" in o && o.workflow !== undefined) body.workflow = o.workflow;
+    if ("ownerOrg" in o && o.ownerOrg !== undefined && "workflow" in o) body.owner_org = o.ownerOrg;
+    if (o.version !== undefined) body.version = o.version;
+    if ("enabled" in o && o.enabled !== undefined) body.enabled = o.enabled;
+    if (o.dailyCap !== undefined) body.daily_cap = o.dailyCap;
+    if (o.modules !== undefined) body.modules = o.modules;
+    if (o.runName !== undefined) body.run_name = o.runName;
+    if (o.allowPublish !== undefined) body.allow_publish = o.allowPublish;
+    if (o.allowUltrasearch !== undefined) body.allow_ultrasearch = o.allowUltrasearch;
+    if (o.webhookUrl !== undefined) body.webhook_url = o.webhookUrl;
+    return body;
   }
 
   /** The body of run start and run estimate. */
@@ -3820,12 +4404,35 @@ export class Valyu {
     if (o.ownerOrg !== undefined) body.owner_org = o.ownerOrg;
     if (o.inputs !== undefined) body.inputs = o.inputs;
     if (o.modules !== undefined) body.modules = o.modules;
-    if (o.tier !== undefined) body.tier = o.tier;
+    if (o.tier !== undefined && !workflowRunTierWarned) {
+      workflowRunTierWarned = true;
+      console.warn("tier is set on each verify step in the workflow; this argument is ignored");
+    }
     if (o.name !== undefined) body.name = o.name;
     if (o.allowPublish !== undefined) body.allow_publish = o.allowPublish;
     if (o.allowUltrasearch !== undefined) body.allow_ultrasearch = o.allowUltrasearch;
     if (o.mcpCredentials !== undefined) body.mcp_credentials = o.mcpCredentials;
     if (o.webhookUrl !== undefined) body.webhook_url = o.webhookUrl;
+    return body;
+  }
+
+  /** The body of a schedule create or update. Only the fields that are set. There is no `tier`. `webhookUrl: null` is sent as null. */
+  private _wfScheduleBody(o: WorkflowScheduleCreateOptions | WorkflowScheduleUpdateOptions): Record<string, any> {
+    const c = o as Partial<WorkflowScheduleCreateOptions> & WorkflowScheduleUpdateOptions;
+    const body: Record<string, any> = {};
+    if (c.workflow !== undefined) body.workflow = c.workflow;
+    if (c.version !== undefined) body.version = c.version;
+    if (c.ownerOrg !== undefined) body.owner_org = c.ownerOrg;
+    if (c.name !== undefined) body.name = c.name;
+    if (c.inputs !== undefined) body.inputs = c.inputs;
+    if (c.trigger !== undefined) body.trigger = c.trigger;
+    if (c.enabled !== undefined) body.enabled = c.enabled;
+    if (c.webhookUrl !== undefined) body.webhook_url = c.webhookUrl; // null removes the URL
+    if (c.modules !== undefined) body.modules = c.modules;
+    if (c.runName !== undefined) body.run_name = c.runName;
+    if (c.allowPublish !== undefined) body.allow_publish = c.allowPublish;
+    if (c.allowUltrasearch !== undefined) body.allow_ultrasearch = c.allowUltrasearch;
+    if (c.missedPolicy !== undefined) body.missed_policy = c.missedPolicy;
     return body;
   }
 
@@ -3848,6 +4455,23 @@ export class Valyu {
     }
     if (o.data) {
       body.data = o.data.map((x) => ({ base: x.base, version_ref: x.versionRef, rows: x.rows }));
+    }
+    if (o.items) {
+      body.items = {
+        ...(o.items.approveAll !== undefined ? { approve_all: o.items.approveAll } : {}),
+        ...(o.items.decisions
+          ? {
+              decisions: o.items.decisions.map((x) => ({
+                step: x.step,
+                key: x.key,
+                decision: x.decision,
+                ...(x.base !== undefined ? { base: x.base } : {}),
+                ...(x.reportMarkdown !== undefined ? { report_markdown: x.reportMarkdown } : {}),
+                ...(x.data !== undefined ? { data: x.data } : {}),
+              })),
+            }
+          : {}),
+      };
     }
     if (o.note !== undefined) body.note = o.note;
     return body;
@@ -3891,12 +4515,24 @@ export class Valyu {
     const intervalMs = o.intervalMs ?? 5_000;
     const stopAtCheckpoint = o.stopAtCheckpoint ?? true;
     const deadline = Date.now() + timeoutMs;
+    // Read with If-None-Match: a 304 answer means the run did not change, so the last read still stands.
+    let last: any;
+    let etag: string | undefined;
+    let waitMs = intervalMs;
     for (;;) {
-      const r = await this._wf("GET", `/workflows/runs/${encodeURIComponent(runId)}`);
+      const r = await this._wf("GET", `/workflows/runs/${encodeURIComponent(runId)}`, { ifNoneMatch: etag });
       if (!r.success) return r;
-      if (["completed", "failed", "cancelled"].includes(r.status) || (stopAtCheckpoint && r.status === "awaiting_input")) return r;
-      if (Date.now() + intervalMs > deadline) return r;
-      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+      if (r.notModified && last) {
+        // The run is unchanged: keep the last read, with its status.
+      } else {
+        last = r;
+      }
+      if (r.etag) etag = r.etag;
+      if (["completed", "failed", "cancelled"].includes(last.status) || (stopAtCheckpoint && last.status === "awaiting_input")) return last;
+      // The API says when to read again while the run is not over. Never read faster than `intervalMs`.
+      waitMs = Math.max(intervalMs, typeof r.retryAfter === "number" ? r.retryAfter * 1000 : 0);
+      if (Date.now() + waitMs > deadline) return last;
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
   }
 
@@ -3912,6 +4548,288 @@ export class Valyu {
       return { success: true, upload_id: signed.upload_id };
     } catch (e: any) {
       return { success: false, error: `Upload failed: ${e?.response?.status ?? e?.message}`, httpStatus: e?.response?.status };
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Monitor
+  // -------------------------------------------------------------------------
+
+  /** A query string from the options that were set, URL-encoded (a `+` in a timestamp offset survives). */
+  private monitorQuery(params: Record<string, string | number | undefined>): string {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined) query.append(key, String(value));
+    }
+    const text = query.toString();
+    return text ? `?${text}` : "";
+  }
+
+  /** The URL of a monitor, or of a path under it. */
+  private monitorUrl(monitorId: string, suffix = ""): string {
+    return `${this.baseUrl}/monitor/${encodeURIComponent(monitorId)}${suffix}`;
+  }
+
+  /** The URL of an alert, or of a path under it. */
+  private monitorAlertUrl(alertId: string, suffix = ""): string {
+    return `${this.baseUrl}/monitor/alerts/${encodeURIComponent(alertId)}${suffix}`;
+  }
+
+  /**
+   * Monitor: Create a monitor, a standing query that new items are scored against.
+   * The response carries `webhook_secret` when you set `webhookUrl`; it is shown once.
+   * By default each match is delivered as it happens and no research runs. Set `digest` to batch
+   * matches on a schedule, and `deepResearch` (`{}` for the defaults) to run DeepResearch on them.
+   * Any API key can create one; its charges count against the creating key's spend cap. A 402 with
+   * `code` `"spend_cap_reached"` or `"insufficient_credits"` means the key or the organisation cannot
+   * pay today's charge: raise the key's spend cap or top up.
+   * @param options - query, and optionally name, sources, active, webhookUrl, pauseAt, emailAlerts, emailRecipients, digest, deepResearch, extract
+   */
+  private async _monitorCreate(
+    options: MonitorCreateOptions
+  ): Promise<MonitorResponse> {
+    const invalid = unknownMonitorPayloadOption(options);
+    if (invalid) return invalid;
+    try {
+      const response = await this.withRateLimitRetry(() =>
+        this.client.post(`${this.baseUrl}/monitor`, monitorPayload(options), {
+          headers: this.headers,
+          timeout: this.timeout,
+        })
+      );
+      return { success: true, monitor: response.data };
+    } catch (e: any) {
+      return monitorFailure(e);
+    }
+  }
+
+  /** Monitor: List your organization's monitors, newest first. */
+  private async _monitorList(
+    options: MonitorListOptions = {}
+  ): Promise<MonitorListResponse> {
+    const invalid = unknownMonitorOption(options, ["limit", "offset"]);
+    if (invalid) return invalid;
+    try {
+      const query = this.monitorQuery({ limit: options.limit, offset: options.offset });
+      const response = await this.client.get(`${this.baseUrl}/monitor${query}`, {
+        headers: this.headers,
+        timeout: this.timeout,
+      });
+      return { success: true, ...response.data };
+    } catch (e: any) {
+      return monitorFailure(e);
+    }
+  }
+
+  /** Monitor: Read one monitor. It never includes `webhook_secret`. */
+  private async _monitorGet(monitorId: string): Promise<MonitorResponse> {
+    try {
+      const response = await this.client.get(this.monitorUrl(monitorId), {
+        headers: this.headers,
+        timeout: this.timeout,
+      });
+      return { success: true, monitor: response.data };
+    } catch (e: any) {
+      return monitorFailure(e);
+    }
+  }
+
+  /**
+   * Monitor: Change a monitor. Only the fields you send change. `digest: null` delivers each
+   * match as it happens and `deepResearch: null` turns research off. Inside an object only the
+   * keys you send change, except `deepResearch.settings`, which is replaced whole.
+   */
+  private async _monitorUpdate(
+    monitorId: string,
+    options: MonitorUpdateOptions
+  ): Promise<MonitorResponse> {
+    const invalid = unknownMonitorPayloadOption(options);
+    if (invalid) return invalid;
+    try {
+      const response = await this.client.patch(
+        this.monitorUrl(monitorId),
+        monitorPayload(options),
+        { headers: this.headers, timeout: this.timeout }
+      );
+      return { success: true, monitor: response.data };
+    } catch (e: any) {
+      return monitorFailure(e);
+    }
+  }
+
+  /** Monitor: Pause a monitor. New items are not scored against it until you resume it. */
+  private async _monitorPause(monitorId: string): Promise<MonitorResponse> {
+    return this._monitorUpdate(monitorId, { active: false });
+  }
+
+  /**
+   * Monitor: Resume a paused monitor. A `pause_at` that has already passed is cleared, so it does not pause again at once.
+   * Fails with HTTP 402 and `code` `"spend_cap_reached"` or `"insufficient_credits"` when the key that created the monitor
+   * or the organisation cannot pay today's charge: raise the key's spend cap or top up, then resume again.
+   */
+  private async _monitorResume(monitorId: string): Promise<MonitorResponse> {
+    return this._monitorUpdate(monitorId, { active: true });
+  }
+
+  /** Monitor: Delete a monitor. Its alerts stay listed, with `monitor_id` null. */
+  private async _monitorDelete(monitorId: string): Promise<MonitorDeleteResponse> {
+    try {
+      const response = await this.client.delete(this.monitorUrl(monitorId), {
+        headers: this.headers,
+        timeout: this.timeout,
+      });
+      return { success: true, ...response.data };
+    } catch (e: any) {
+      return monitorFailure(e);
+    }
+  }
+
+  /**
+   * Monitor: Send one signed `monitor.test` event to the monitor's webhook now.
+   * A receiver that fails is still `success: true`, with `delivered: false`.
+   */
+  private async _monitorTestWebhook(
+    monitorId: string
+  ): Promise<MonitorWebhookTestResponse> {
+    try {
+      const response = await this.client.post(
+        this.monitorUrl(monitorId, "/webhook/test"),
+        {},
+        { headers: this.headers, timeout: this.timeout }
+      );
+      const { delivered, status_code, error } = response.data ?? {};
+      return {
+        success: true,
+        delivered,
+        receiver_status_code: status_code ?? null,
+        receiver_error: error ?? null,
+      };
+    } catch (e: any) {
+      return monitorFailure(e);
+    }
+  }
+
+  /** Monitor: Replace the webhook signing secret. The old one stops working at once; the new one is in this response only. */
+  private async _monitorRotateWebhookSecret(
+    monitorId: string
+  ): Promise<MonitorResponse> {
+    try {
+      const response = await this.client.post(
+        this.monitorUrl(monitorId, "/webhook/rotate"),
+        {},
+        { headers: this.headers, timeout: this.timeout }
+      );
+      return { success: true, monitor: response.data };
+    } catch (e: any) {
+      return monitorFailure(e);
+    }
+  }
+
+  /** Monitor alerts: List matched items, newest first. */
+  private async _monitorAlertsList(
+    options: MonitorAlertsListOptions = {}
+  ): Promise<MonitorAlertsListResponse> {
+    const invalid = unknownMonitorOption(options, ["monitorId", "status", "since", "until", "limit", "offset"]);
+    if (invalid) return invalid;
+    try {
+      const query = this.monitorQuery({
+        monitor_id: options.monitorId,
+        status: options.status,
+        since: options.since,
+        until: options.until,
+        limit: options.limit,
+        offset: options.offset,
+      });
+      const response = await this.client.get(`${this.baseUrl}/monitor/alerts${query}`, {
+        headers: this.headers,
+        timeout: this.timeout,
+      });
+      return { success: true, ...response.data };
+    } catch (e: any) {
+      return monitorFailure(e);
+    }
+  }
+
+  /** Monitor alerts: Read one alert. When its status is `started`, poll its `deepresearch_id` with the key that created the monitor. */
+  private async _monitorAlertsGet(alertId: string): Promise<MonitorAlertResponse> {
+    try {
+      const response = await this.client.get(this.monitorAlertUrl(alertId), {
+        headers: this.headers,
+        timeout: this.timeout,
+      });
+      return { success: true, alert: response.data };
+    } catch (e: any) {
+      return monitorFailure(e);
+    }
+  }
+
+  /** Monitor feedback: Say how a match did. One entry per alert; giving feedback again replaces it. */
+  private async _monitorFeedbackSubmit(
+    alertId: string,
+    options: MonitorFeedbackOptions
+  ): Promise<MonitorFeedbackResponse> {
+    const invalid = unknownMonitorOption(options, ["isMatch", "feedback"]);
+    if (invalid) return invalid;
+    try {
+      const body: Record<string, any> = { is_match: options.isMatch };
+      if (options.feedback !== undefined) body.feedback = options.feedback;
+      const response = await this.client.post(
+        this.monitorAlertUrl(alertId, "/feedback"),
+        body,
+        { headers: this.headers, timeout: this.timeout }
+      );
+      return { success: true, feedback: response.data };
+    } catch (e: any) {
+      return monitorFailure(e);
+    }
+  }
+
+  /** Monitor feedback: Read the feedback given for one alert. `feedback` is `null` when there is none. */
+  private async _monitorFeedbackGet(
+    alertId: string
+  ): Promise<MonitorFeedbackResponse> {
+    try {
+      const response = await this.client.get(this.monitorAlertUrl(alertId, "/feedback"), {
+        headers: this.headers,
+        timeout: this.timeout,
+      });
+      return { success: true, feedback: response.data?.feedback ?? null };
+    } catch (e: any) {
+      return monitorFailure(e);
+    }
+  }
+
+  /** Monitor feedback: Remove the feedback given for one alert. `deleted` is `false` when there was none. */
+  private async _monitorFeedbackDelete(
+    alertId: string
+  ): Promise<MonitorFeedbackDeleteResponse> {
+    try {
+      const response = await this.client.delete(this.monitorAlertUrl(alertId, "/feedback"), {
+        headers: this.headers,
+        timeout: this.timeout,
+      });
+      return { success: true, ...response.data };
+    } catch (e: any) {
+      return monitorFailure(e);
+    }
+  }
+
+  /** Monitor feedback: List a monitor's feedback, newest first. */
+  private async _monitorFeedbackList(
+    monitorId: string,
+    options: MonitorFeedbackListOptions = {}
+  ): Promise<MonitorFeedbackListResponse> {
+    const invalid = unknownMonitorOption(options, ["limit"]);
+    if (invalid) return invalid;
+    try {
+      const query = this.monitorQuery({ limit: options.limit });
+      const response = await this.client.get(this.monitorUrl(monitorId, `/feedback${query}`), {
+        headers: this.headers,
+        timeout: this.timeout,
+      });
+      return { success: true, ...response.data };
+    } catch (e: any) {
+      return monitorFailure(e);
     }
   }
 }
@@ -4086,6 +5004,42 @@ export type {
   WorkflowVersionsResponse,
   WorkflowPreviewResponse,
   WorkflowDeleteResponse,
+  MonitorSource,
+  MonitorDigestEvery,
+  MonitorPausedReason,
+  MonitorAlertStatus,
+  MonitorDigestOptions,
+  MonitorDeepResearchOptions,
+  MonitorExtract,
+  MonitorPricing,
+  MonitorCreateOptions,
+  MonitorUpdateOptions,
+  MonitorListOptions,
+  MonitorAlertsListOptions,
+  MonitorFeedbackOptions,
+  MonitorFeedbackListOptions,
+  MonitorDigest,
+  MonitorDeepResearch,
+  Monitor,
+  MonitorAlertItem,
+  MonitorClinicalTrial,
+  MonitorClinicalTrialChange,
+  MonitorPatent,
+  MonitorFeedback,
+  MonitorAlert,
+  MonitorResponse,
+  MonitorListResponse,
+  MonitorDeleteResponse,
+  MonitorWebhookTestResponse,
+  MonitorAlertResponse,
+  MonitorAlertsListResponse,
+  MonitorFeedbackResponse,
+  MonitorFeedbackListResponse,
+  MonitorFeedbackDeleteResponse,
+  MonitorErrorResponse,
+  MonitorWebhookVerifyOptions,
+  WebhookHeaderValue,
+  MonitorErrorFields,
   WorkflowApiError,
   WorkflowApiResult,
   WorkflowBinding,
@@ -4098,9 +5052,25 @@ export type {
   WorkflowDefinitionSaveOptions,
   WorkflowEstimate,
   WorkflowForEach,
+  WorkflowLoop,
+  WorkflowLoopCarry,
+  WorkflowLoopUntil,
+  WorkflowRunLoopView,
+  WorkflowStepLoopMark,
   WorkflowForkOptions,
   WorkflowInputDef,
   WorkflowIssue,
+  WorkflowTriggerBlock,
+  WorkflowActivation,
+  WorkflowActivationCreateOptions,
+  WorkflowActivationEvent,
+  WorkflowActivationEventsOptions,
+  WorkflowActivationEventStatus,
+  WorkflowActivationStatus,
+  WorkflowActivationTestOptions,
+  WorkflowActivationUpdateOptions,
+  WorkflowBlockDiff,
+  WorkflowTriggerPreviewOptions,
   WorkflowMcpCredential,
   WorkflowMcpServer,
   WorkflowOutputEntry,
@@ -4116,6 +5086,22 @@ export type {
   WorkflowRunOptions,
   WorkflowRunStepView,
   WorkflowRunSummary,
+  WorkflowRunTrigger,
+  WorkflowRunWebhookPayload,
+  WorkflowCheckpoint,
+  WorkflowCheckpointItem,
+  WorkflowCheckpointItemStep,
+  WorkflowItemDecision,
+  WorkflowPreviousRun,
+  WorkflowListItem,
+  WorkflowSchedule,
+  WorkflowScheduleCreateOptions,
+  WorkflowScheduleListOptions,
+  WorkflowScheduleStatus,
+  WorkflowScheduleTrigger,
+  WorkflowScheduleUpdateOptions,
+  WorkflowCadence,
+  WorkflowMissedPolicy,
   WorkflowRunTier,
   WorkflowShareOptions,
   WorkflowStep,
