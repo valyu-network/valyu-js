@@ -468,6 +468,16 @@ await wf.activations.update(act.id, { dailyCap: null });                        
 await wf.activations.pause(act.id);                                                      // also: resume, on, off, diff, get, list, delete
 ```
 
+`off` is the same as `pause` now, so a read shows `paused`. A workflow can have up to 100 steps.
+
+Read what a verify step found, and how it decided each conflict:
+
+```ts
+const page = await wf.runs.conflicts(runId, "verify1", { status: "open", limit: 25 }); // page.conflicts, page.conflict_summary, page.next_cursor
+const v = await wf.definitions.validate(definition);                                    // v.suggestions: hints with step, message, inputs_key
+await wf.definitions.setLayout("company-brief", { layout, dismissed: { "verify1:verify_suggested": "<inputs_key>" } });
+```
+
 #### Task templates (deprecated)
 
 The task template methods below keep working. Use the graph workflows above.

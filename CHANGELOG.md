@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.13.4
+
+- Workflows: new `runs.conflicts(runId, stepId, { limit, cursor, status })` lists the conflicts that a verify step found and how it decided each one. It is paged (`limit` 1 to 50, `next_cursor`), and open conflicts come first. A run with no stored conflicts, or a step that is not done, answers `conflicts_available: false` with `conflicts_unavailable_reason`. New types `WorkflowConflictsPage`, `WorkflowConflictsOptions`, `WorkflowConflict` (with `WorkflowConflictSide` and `WorkflowConflictSource`), `WorkflowConflictStatus` (`resolved`, `kept_both`, `removed`, `open`) and `WorkflowConflictSummary`.
+- Workflows: `WorkflowCheckpoint` has `conflicts`, `conflict_summary`, `conflicts_total`, `conflicts_available` and `conflicts_unavailable_reason`. A verify step of a run has `conflict_summary`. A for-each step that has items is listed only in `item_steps` of a checkpoint, not in `reviewed`.
+- Workflows: the answers of `definitions.validate`, `save` and `fork` have `suggestions` (`WorkflowSuggestion`: `code`, `step`, `shape`, `message`, `inputs_key`, `fix`). `definitions.setLayout` takes `dismissed` (`{ "<step>:<code>": "<inputs_key>" }`, `{}` clears it), and its answer shows `dismissed`. New types `WorkflowValidateResult`, `WorkflowSaveResult` and `WorkflowLayoutResult`.
+- Workflows: a definition can have up to 100 steps (was 50). From 80 steps the check adds a `near_step_limit` warning.
+- Workflow monitors: `off` now reads as `paused`, and `activations.off()` is the same as `pause()`. `off` stays in `WorkflowActivationStatus` for old records.
+- `deepresearch.list()` takes `excludeWorkflowTasks: true` to leave out the tasks that a workflow run started. A task of a one-step run stays, and has `workflow_one_step`.
+
 ## 2.13.3
 
 - `search()`: new `highlights` option. Pass `true` for verbatim highlight passages with the API defaults, or `{ maxCharacters, query }`. `maxCharacters` is the total highlight characters per result (integer 500 to 25000, API default 3000). `query` picks passages with a different question than the search query (max 1000 characters). The SDK sends `highlights` only when you set it. It returns an error response before any request is sent if `maxCharacters` is out of range, if `query` is too long, or if `highlights` is used with `fastMode` or `urlOnly`. An empty object is sent as `true`.

@@ -1031,6 +1031,7 @@ export function effectiveCostDetail(r: {
 
 export interface DeepResearchTaskListItem {
   deepresearch_id: string;
+  workflow_one_step?: boolean; // true when the task belongs to a one-step workflow run
   query: string; // Research query
   input?: string; // Deprecated: use query instead
   title?: string; // Auto-generated report title
@@ -1335,6 +1336,8 @@ export interface StreamCallback {
 
 export interface ListOptions {
   limit?: number;
+  /** Leave out the tasks that a workflow run started (a one-step run stays). */
+  excludeWorkflowTasks?: boolean;
 }
 
 // Batch API Types
@@ -2095,6 +2098,7 @@ export interface WorkflowDefinition {
  * `path` is for example `["steps", "R1", "query"]`.
  */
 export interface WorkflowIssue {
+  // A definition can have 1 to 100 steps. From 80 steps (80% of the limit) a warning has the code `near_step_limit`.
   severity?: "error" | "warning";
   code: string;
   message: string;
@@ -2365,8 +2369,141 @@ export interface WorkflowCheckpointApproveOptions {
 export interface WorkflowLayoutOptions {
   /** Editor positions: `{ stepId: { x, y } }`. */
   layout: Record<string, { x: number; y: number }>;
+  /**
+   * Dismissed suggestions: `{ "<step>:<code>": "<inputs_key>" }`. It replaces the saved set. `{}` clears it.
+   * At most 200 keys. Leave it out to keep the saved set.
+   */
+  dismissed?: Record<string, string>;
   /** The version to change. The default is the latest. */
   version?: number;
+}
+
+/** A hint that the validate, save and fork answers can carry. `code` is `verify_suggested` today. */
+export interface WorkflowSuggestion {
+  code: "verify_suggested" | string;
+  /** The step the hint is about. */
+  step: string;
+  /** The shape that triggered it, for example a research step that fans out to many. */
+  shape?: string;
+  message: string;
+  /** Dismiss it with `setLayout({ dismissed: { "<step>:<code>": inputs_key } })`. */
+  inputs_key: string;
+  /** What to change in the definition. */
+  fix?: any;
+  [key: string]: any;
+}
+
+/** The answer of `definitions.validate`. */
+export interface WorkflowValidateResult {
+  ok: boolean;
+  digest: string | null;
+  errors: WorkflowIssue[];
+  warnings: WorkflowIssue[];
+  suggestions?: WorkflowSuggestion[];
+  graph: Record<string, any> | null;
+}
+
+/** The answer of `definitions.save` and `definitions.fork`. */
+export interface WorkflowSaveResult {
+  id: string;
+  name: string;
+  version: number;
+  digest?: string;
+  saved_digest?: string;
+  owner_org?: string;
+  created_at?: string;
+  warnings?: WorkflowIssue[];
+  suggestions?: WorkflowSuggestion[];
+  [key: string]: any;
+}
+
+/** The answer of `definitions.setLayout`. */
+export interface WorkflowLayoutResult {
+  name: string;
+  version: number;
+  layout: Record<string, { x: number; y: number }>;
+  /** `{ "<step>:<code>": "<inputs_key>" }`. */
+  dismissed: Record<string, string>;
+  updated_at: string;
+}
+
+/** The status of a conflict: `open` needs a reviewer. */
+export type WorkflowConflictStatus = "resolved" | "kept_both" | "removed" | "open";
+
+/** How many conflicts of each status a verify step found. */
+export interface WorkflowConflictSummary {
+  resolved: number;
+  kept_both: number;
+  removed: number;
+  open: number;
+}
+
+/** A passage that supports a side of a conflict. */
+export interface WorkflowConflictSource {
+  alias: number | null;
+  title: string | null;
+  url: string | null;
+  quote: string;
+  origin: "primary" | "secondary" | "unknown";
+  as_of: string | null;
+}
+
+/** One side of a conflict. For a for-each step, `item` is the item key. */
+export interface WorkflowConflictSide {
+  /** The step that holds the report. */
+  report: string;
+  item?: string;
+  unit?: string;
+  claim_id: string;
+  text: string | null;
+  /** Set only for an `adopt` decision when the value is clearly in this side. */
+  chosen?: boolean;
+  sources: WorkflowConflictSource[];
+}
+
+/** One conflict that a verify step found, and how it decided it. */
+export interface WorkflowConflict {
+  id: string;
+  /** The verify step. */
+  step: string;
+  topic: string;
+  status: WorkflowConflictStatus;
+  decision: "adopt" | "keep_both" | "remove" | "open_question" | string;
+  value: string | null;
+  confidence: "high" | "medium" | "low" | string;
+  reason: string;
+  question: string | null;
+  sides: WorkflowConflictSide[];
+  /** Passages of the decision that belong to no side. */
+  evidence: WorkflowConflictSource[];
+  second_check: { verdict: "approve" | "reject" | "cannot_tell"; note: string | null; quote_verified?: boolean } | null;
+  edits: Array<{ report: string; item?: string; unit?: string; kind: "exact" | "open_question" | "reword"; from_version: string | null; to_version: string | null; changed: number }>;
+  unapplied: Array<{ report: string; item?: string; unit?: string; reason: string }>;
+  [key: string]: any;
+}
+
+export interface WorkflowConflictsOptions {
+  /** 1 to 50. Default 25. */
+  limit?: number;
+  /** The `next_cursor` of the page before. */
+  cursor?: string;
+  /** Only the conflicts with this status. */
+  status?: WorkflowConflictStatus;
+}
+
+/** The answer of `runs.conflicts`. Open conflicts come first. */
+export interface WorkflowConflictsPage {
+  step: string;
+  attempt?: number;
+  conflicts: WorkflowConflict[];
+  /** Counts all the conflicts of the step by status, not only the ones that match `status`. */
+  conflict_summary: WorkflowConflictSummary;
+  /** Counts the conflicts that match `status`. */
+  total: number;
+  next_cursor: string | null;
+  conflicts_available: boolean;
+  /** Only when `conflicts_available` is false: `not_recorded` or `step_not_finished`. */
+  conflicts_unavailable_reason?: "not_recorded" | "step_not_finished" | string;
 }
 
 /** One item of a for-each step in a checkpoint read. */
@@ -2401,6 +2538,14 @@ export interface WorkflowCheckpoint {
   data: any[];
   /** Only when the checkpoint reviews a for-each step. */
   item_steps?: WorkflowCheckpointItemStep[];
+  /** The conflicts of the verify steps that the checkpoint reviews: open first, at most 50, with shortened quotes. */
+  conflicts?: WorkflowConflict[];
+  conflict_summary?: WorkflowConflictSummary;
+  /** All the conflicts, not only the ones in `conflicts`. */
+  conflicts_total?: number;
+  conflicts_available?: boolean;
+  /** Only when `conflicts_available` is false. */
+  conflicts_unavailable_reason?: string;
   [key: string]: any;
 }
 
@@ -2472,6 +2617,8 @@ export interface WorkflowRunStepView {
   findings_url?: string;
   corrections?: number;
   open_questions?: number;
+  /** A verify step: conflicts by status. Read them with `runs.conflicts`. */
+  conflict_summary?: WorkflowConflictSummary;
   /** A verify check that stopped at its spend limit. */
   partial?: Record<string, any>;
   [key: string]: any;
@@ -3110,8 +3257,9 @@ export interface WorkflowTriggerBlock {
   sources?: string[];
 }
 
-/** `paused` is a pause by the owner (`pause_reason` says so); the `paused_*` states are automatic. */
+/** `paused` is a pause by the owner (`pause_reason` says so). `off()` is the same as `pause()` now, so a read shows `paused`, never `off`; the `paused_*` states are automatic. */
 export type WorkflowActivationStatus =
+  /** Old records only. The API now reads `off` as `paused`. */
   | "off"
   | "active"
   /** The owner paused it (`activations.pause`). */

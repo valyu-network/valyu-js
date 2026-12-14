@@ -15,7 +15,6 @@ import type {
   WorkflowDefinitionSaveOptions,
   WorkflowEstimate,
   WorkflowForkOptions,
-  WorkflowIssue,
   WorkflowRun,
   WorkflowRunListOptions,
   WorkflowRunOptions,
@@ -137,9 +136,14 @@ import {
   WorkflowRunGetOptions,
   WorkflowActivationListOptions,
   WorkflowStepFindings,
+  WorkflowValidateResult,
+  WorkflowSaveResult,
+  WorkflowLayoutResult,
+  WorkflowConflictsOptions,
+  WorkflowConflictsPage,
 } from "./types";
 
-const SDK_VERSION = "2.13.3";
+const SDK_VERSION = "2.13.4";
 
 
 // The run-level `tier` option is deprecated. Warn once per process.
@@ -1175,12 +1179,12 @@ export class Valyu {
       list: (options?: WorkflowDefinitionListOptions) => Promise<WorkflowApiResult<Record<string, any>>>;
       get: (name: string, options?: WorkflowDefinitionGetOptions) => Promise<WorkflowApiResult<Record<string, any>>>;
       versions: (name: string, options?: { ownerOrg?: string }) => Promise<WorkflowApiResult<{ versions: any[] }>>;
-      validate: (definition: WorkflowDefinition) => Promise<WorkflowApiResult<{ ok: boolean; digest: string | null; errors: WorkflowIssue[]; warnings: WorkflowIssue[]; graph: Record<string, any> | null }>>;
+      validate: (definition: WorkflowDefinition) => Promise<WorkflowApiResult<WorkflowValidateResult>>;
       /** Save the next version of a name. A refused save has `code` `workflow_definition.invalid`; `error` and `details.errors` list each issue with its code, step and path. */
-      save: (definition: WorkflowDefinition, options?: WorkflowDefinitionSaveOptions) => Promise<WorkflowApiResult<Record<string, any>>>;
+      save: (definition: WorkflowDefinition, options?: WorkflowDefinitionSaveOptions) => Promise<WorkflowApiResult<WorkflowSaveResult>>;
       /** Change the editor positions of steps. It does not change the compile digest. */
-      setLayout: (name: string, options: WorkflowLayoutOptions) => Promise<WorkflowApiResult<Record<string, any>>>;
-      fork: (options: WorkflowForkOptions) => Promise<WorkflowApiResult<Record<string, any>>>;
+      setLayout: (name: string, options: WorkflowLayoutOptions) => Promise<WorkflowApiResult<WorkflowLayoutResult>>;
+      fork: (options: WorkflowForkOptions) => Promise<WorkflowApiResult<WorkflowSaveResult>>;
       share: (name: string, options: WorkflowShareOptions) => Promise<WorkflowApiResult<{ name: string; shared_with: string[]; forkable: boolean }>>;
       delete: (name: string) => Promise<WorkflowApiResult<{ name: string; deleted: boolean; deleted_at: string; versions: number }>>;
       programs: () => Promise<WorkflowApiResult<{ programs: any[] }>>;
@@ -1189,7 +1193,7 @@ export class Valyu {
       /** List the versions of one name, oldest first, with paging (`GET /workflows/definitions/{name}/versions`). Without `limit`, every version. */
       versionsPage: (name: string, options?: WorkflowDefinitionVersionsPageOptions) => Promise<WorkflowApiResult<{ versions: any[]; next_cursor: string | null }>>;
       /** Copy a shipped definition, or one that another organisation shares as forkable, into your organisation (`POST /workflows/definitions/{name}/fork`). `name` is the source. The answer is the answer of a save. */
-      forkFrom: (name: string, options?: WorkflowDefinitionForkFromOptions) => Promise<WorkflowApiResult<Record<string, any>>>;
+      forkFrom: (name: string, options?: WorkflowDefinitionForkFromOptions) => Promise<WorkflowApiResult<WorkflowSaveResult>>;
       /** Free preview of the monitor triggers of a definition, or of a saved name and version (`POST /workflows/definitions/validate/triggers`). */
       validateTriggers: (options: WorkflowTriggerPreviewOptions) => Promise<WorkflowApiResult<WorkflowTriggerPreview>>;
       /** The same operations as above, on the canonical `/workflows/definitions...` paths. The names match the Python SDK (`definitions.canonical`). */
@@ -1197,10 +1201,10 @@ export class Valyu {
         list: (options?: WorkflowDefinitionListPageOptions) => Promise<WorkflowApiResult<{ definitions: WorkflowDefinitionListItem[]; next_cursor: string | null }>>;
         get: (name: string, options?: WorkflowDefinitionGetOptions) => Promise<WorkflowApiResult<Record<string, any>>>;
         versions: (name: string, options?: WorkflowDefinitionVersionsPageOptions) => Promise<WorkflowApiResult<{ versions: any[]; next_cursor: string | null }>>;
-        save: (definition: WorkflowDefinition, options?: WorkflowDefinitionSaveOptions) => Promise<WorkflowApiResult<Record<string, any>>>;
-        validate: (definition: WorkflowDefinition) => Promise<WorkflowApiResult<{ ok: boolean; digest: string | null; errors: WorkflowIssue[]; warnings: WorkflowIssue[]; graph: Record<string, any> | null }>>;
+        save: (definition: WorkflowDefinition, options?: WorkflowDefinitionSaveOptions) => Promise<WorkflowApiResult<WorkflowSaveResult>>;
+        validate: (definition: WorkflowDefinition) => Promise<WorkflowApiResult<WorkflowValidateResult>>;
         validateTriggers: (options: WorkflowTriggerPreviewOptions) => Promise<WorkflowApiResult<WorkflowTriggerPreview>>;
-        setLayout: (name: string, options: WorkflowLayoutOptions) => Promise<WorkflowApiResult<Record<string, any>>>;
+        setLayout: (name: string, options: WorkflowLayoutOptions) => Promise<WorkflowApiResult<WorkflowLayoutResult>>;
         share: (name: string, options: WorkflowShareOptions) => Promise<WorkflowApiResult<{ name: string; shared_with: string[]; forkable: boolean }>>;
         delete: (name: string, options?: { ownerOrg?: string }) => Promise<WorkflowApiResult<{ id: string; name: string; deleted: boolean; deleted_at: string; versions: number }>>;
         fork: (name: string, options?: WorkflowDefinitionForkFromOptions) => Promise<WorkflowApiResult<Record<string, any>>>;
@@ -1236,6 +1240,8 @@ export class Valyu {
       setShare: (runId: string, options: { public: boolean }) => Promise<WorkflowApiResult<WorkflowRunShare>>;
       stepData: (runId: string, stepId: string, options?: { item?: string }) => Promise<WorkflowApiResult<{ data: any }>>;
       stepReport: (runId: string, stepId: string, options?: { item?: string; version?: number }) => Promise<WorkflowApiResult<Record<string, any>>>;
+      /** List the conflicts that a verify step found and how it decided each one. Open conflicts come first. Page with `next_cursor`. */
+      conflicts: (runId: string, stepId: string, options?: WorkflowConflictsOptions) => Promise<WorkflowApiResult<WorkflowConflictsPage>>;
       stepItems: (runId: string, stepId: string, options?: { limit?: number; cursor?: string }) => Promise<WorkflowApiResult<{ items: any[]; total: number; next_cursor: string | null }>>;
       getCheckpoint: (runId: string, checkpointId: string) => Promise<WorkflowApiResult<WorkflowCheckpoint>>;
       approveCheckpoint: (runId: string, checkpointId: string, options: WorkflowCheckpointApproveOptions) => Promise<WorkflowApiResult<WorkflowRun & { versions: any; warnings: any[] }>>;
@@ -1429,7 +1435,7 @@ export class Valyu {
         versions: (name, o = {}) => this._wf("GET", `/workflows/${encodeURIComponent(name)}/versions`, { query: { owner_org: o.ownerOrg } }),
         validate: (definition) => this._wf("POST", "/workflows/validate", { body: { definition } }),
         save: (definition, o = {}) => this._wf("POST", "/workflows", { body: { definition, ...(o.baseVersion !== undefined ? { base_version: o.baseVersion } : {}), ...(o.layout !== undefined ? { layout: o.layout } : {}) } }),
-        setLayout: (name, o) => this._wf("PUT", `/workflows/${encodeURIComponent(name)}/layout`, { body: { layout: o.layout, ...(o.version !== undefined ? { version: o.version } : {}) } }),
+        setLayout: (name, o) => this._wf("PUT", `/workflows/${encodeURIComponent(name)}/layout`, { body: { layout: o.layout, ...(o.dismissed !== undefined ? { dismissed: o.dismissed } : {}), ...(o.version !== undefined ? { version: o.version } : {}) } }),
         fork: (o) => this._wf("POST", "/workflows", { body: { forked_from: { owner_org: o.ownerOrg, name: o.name, version: o.version }, ...(o.newName !== undefined ? { name: o.newName } : {}) } }),
         share: (name, o) => this._wf("PUT", `/workflows/${encodeURIComponent(name)}/sharing`, { body: { orgs: o.orgs, ...(o.forkable !== undefined ? { forkable: o.forkable } : {}) } }),
         delete: (name) => this._wf("DELETE", `/workflows/${encodeURIComponent(name)}`),
@@ -1445,7 +1451,7 @@ export class Valyu {
           save: (definition, o = {}) => this._wf("POST", "/workflows/definitions", { body: { definition, ...(o.baseVersion !== undefined ? { base_version: o.baseVersion } : {}), ...(o.layout !== undefined ? { layout: o.layout } : {}) } }),
           validate: (definition) => this._wf("POST", "/workflows/definitions/validate", { body: { definition } }),
           validateTriggers: (o) => this._wf("POST", "/workflows/definitions/validate/triggers", { body: this._wfTriggerPreviewBody(o) }),
-          setLayout: (name, o) => this._wf("PUT", `/workflows/definitions/${encodeURIComponent(name)}/layout`, { body: { layout: o.layout, ...(o.version !== undefined ? { version: o.version } : {}) } }),
+          setLayout: (name, o) => this._wf("PUT", `/workflows/definitions/${encodeURIComponent(name)}/layout`, { body: { layout: o.layout, ...(o.dismissed !== undefined ? { dismissed: o.dismissed } : {}), ...(o.version !== undefined ? { version: o.version } : {}) } }),
           share: (name, o) => this._wf("PUT", `/workflows/definitions/${encodeURIComponent(name)}/sharing`, { body: { orgs: o.orgs, ...(o.forkable !== undefined ? { forkable: o.forkable } : {}) } }),
           delete: (name, o = {}) => this._wf("DELETE", `/workflows/definitions/${encodeURIComponent(name)}`, { query: { owner_org: o.ownerOrg } }),
           fork: (name, o = {}) => this._wf("POST", `/workflows/definitions/${encodeURIComponent(name)}/fork`, { body: { ...(o.ownerOrg !== undefined ? { owner_org: o.ownerOrg } : {}), ...(o.version !== undefined ? { version: o.version } : {}), ...(o.newName !== undefined ? { new_name: o.newName } : {}) } }),
@@ -1469,6 +1475,7 @@ export class Valyu {
         // The route answers with the stored object itself: it is kept under `data`.
         stepData: (runId, stepId, o = {}) => this._wf("GET", `/workflows/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/data`, { query: { item: o.item }, raw: true }),
         stepReport: (runId, stepId, o = {}) => this._wf("GET", `/workflows/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/report`, { query: { item: o.item, version: o.version } }),
+        conflicts: (runId, stepId, o = {}) => this._wf("GET", `/workflows/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/conflicts`, { query: { limit: o.limit, cursor: o.cursor, status: o.status } }),
         stepItems: (runId, stepId, o = {}) => this._wf("GET", `/workflows/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/items`, { query: { limit: o.limit, cursor: o.cursor } }),
         getCheckpoint: (runId, cid) => this._wf("GET", `/workflows/runs/${encodeURIComponent(runId)}/checkpoints/${encodeURIComponent(cid)}`),
         approveCheckpoint: (runId, cid, o) => this._wf("POST", `/workflows/runs/${encodeURIComponent(runId)}/checkpoints/${encodeURIComponent(cid)}/confirm`, { body: this._wfConfirmBody(o) }),
@@ -2825,7 +2832,7 @@ export class Valyu {
     try {
       const limit = options?.limit || 10;
       const response = await this.client.get(
-        `${this.baseUrl}/deepresearch/list?limit=${limit}`,
+        `${this.baseUrl}/deepresearch/list?limit=${limit}${options?.excludeWorkflowTasks ? "&exclude_workflow_tasks=true" : ""}`,
         { headers: this.headers, timeout: this.timeout }
       );
 
@@ -5110,6 +5117,17 @@ export type {
   WorkflowUploadOptions,
   WorkflowUploadSignOptions,
   WorkflowLayoutOptions,
+  WorkflowSuggestion,
+  WorkflowValidateResult,
+  WorkflowSaveResult,
+  WorkflowLayoutResult,
+  WorkflowConflict,
+  WorkflowConflictStatus,
+  WorkflowConflictSide,
+  WorkflowConflictSource,
+  WorkflowConflictSummary,
+  WorkflowConflictsOptions,
+  WorkflowConflictsPage,
   WorkflowWaitOptions,
   WorkflowRunStatus,
   WorkflowStepStatus,
