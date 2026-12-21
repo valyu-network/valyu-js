@@ -523,13 +523,87 @@ export type ChartType = OpenString<KnownChartType>;
 /** Chart kinds: the chart types plus "stacked" and "slope". Unknown strings are accepted. */
 export type ChartKind = OpenString<KnownChartType | "stacked" | "slope">;
 
-export interface FileAttachment {
+/** A new file sent with the task. */
+export interface FileUploadAttachment {
+  /** A data URL (`data:<type>;base64,<data>`) or a base64 string. */
   data: string;
   filename: string;
   mediaType: string;
   /** Context about the file (max 50,000 characters; 100,000 combined across all files). */
   context?: string;
+  /** Your own key-value pairs (string values). When you set it, the upload is also kept in your Files library with this metadata. */
+  metadata?: FileMetadata;
 }
+
+/** A file that is already in your Files library (`valyu.files`). Send `file_id`, not `data`. */
+export interface FileIdAttachment {
+  file_id: string;
+  /** Context about the file (max 50,000 characters; 100,000 combined across all files). */
+  context?: string;
+}
+
+/** One item of `files` on a DeepResearch task: a new upload, or a library file by `file_id` (not both). */
+export type FileAttachment = FileUploadAttachment | FileIdAttachment;
+
+/** One attachment of a DeepResearch task, as the API reports it. */
+export interface DeepResearchAttachment {
+  filename?: string;
+  /** The library file of this attachment, when it has one. */
+  file_id?: string;
+  [key: string]: any;
+}
+
+/** Your own key-value pairs on a library file. At most 16 keys; key `^[A-Za-z0-9_.:-]{1,64}$`; string values up to 512 characters. */
+export type FileMetadata = Record<string, string>;
+
+/** A file in the Files library. */
+export interface LibraryFile {
+  file_id: string;
+  name: string;
+  media_type: string;
+  bytes: number;
+  metadata: FileMetadata;
+  created_at: string;
+  used_in_tasks?: number;
+}
+
+export interface FileListOptions {
+  /** 1 to 100. */
+  limit?: number;
+  /** `next_cursor` of the page before. */
+  cursor?: string;
+  /** Up to 4 filters. Each is sent as `metadata[key]=value`. */
+  metadata?: FileMetadata;
+}
+
+export interface FileUploadOptions {
+  /** The bytes, or in Node a path to a file. */
+  file: Buffer | Uint8Array | Blob | string;
+  /** Needed for bytes and Blob. For a path, the base name of the path. */
+  filename?: string;
+  /** Needed for bytes. For a Blob, `blob.type`. For a path, a guess from the extension. */
+  mediaType?: string;
+  metadata?: FileMetadata;
+  /** Files larger than this many bytes go the direct way (default 7,000,000). */
+  inlineMaxBytes?: number;
+}
+
+export interface FileContentOptions {
+  /** Ask for in-place display (`inline=1`). The API honours it for images and PDF only. */
+  inline?: boolean;
+}
+
+export type FileApiError = {
+  success: false;
+  error: string;
+  /** The API code, for example `files.not_found` or `attachment.too_large`. */
+  code?: string;
+  httpStatus?: number;
+  /** For `files.busy`: seconds to wait. */
+  retryAfter?: number;
+  details?: Record<string, any>;
+};
+export type FileApiResult<T> = ({ success: true } & T) | FileApiError;
 
 /**
  * Cover art for one report. Replaces the brand kit's cover art on the report
@@ -905,6 +979,7 @@ export interface StructuredReport {
 
 export interface DeepResearchCreateResponse {
   success: boolean;
+  attachments?: DeepResearchAttachment[];
   deepresearch_id?: string;
   status?: DeepResearchStatusValue;
   mode?: DeepResearchModeValue; // Filled from research_mode when the API omits it (instant tasks)
@@ -931,6 +1006,7 @@ export interface DeepResearchCreateResponse {
 
 export interface DeepResearchStatusResponse {
   success: boolean;
+  attachments?: DeepResearchAttachment[];
   deepresearch_id?: string;
   status?: DeepResearchStatusValue;
   query?: string;
@@ -2240,7 +2316,8 @@ export interface WorkflowRunOptions {
   ownerOrg?: string;
   /**
    * Input values by name. A file input takes `{ filename, mediaType, data, context? }`
-   * (base64 data URL) or `{ upload_id, context? }` from `workflows.uploads.sign()`.
+   * (base64 data URL), `{ upload_id, context? }` from `workflows.uploads.sign()`, or
+   * `{ file_id, context? }` for a file in your Files library (`valyu.files`).
    */
   inputs?: Record<string, any>;
   modules?: Record<string, boolean>;

@@ -532,6 +532,36 @@ await valyu.workflows.create({
 
 </details>
 
+### Files
+
+Store a file once in your Files library, then attach it to many DeepResearch tasks and workflow runs by `file_id`. The platform key of your organisation sees every file of the organisation; any other API key sees only the files it uploaded.
+
+```typescript
+const up = await valyu.files.upload({
+  file: "./10k.pdf", // a path (Node), a Buffer, a Uint8Array or a Blob
+  metadata: { project: "alpha" },
+});
+if (!up.success) throw new Error(up.error);
+
+// Files up to about 7 MB go in one request; larger files go straight to storage.
+const page = await valyu.files.list({ limit: 20, metadata: { project: "alpha" } });
+for await (const f of valyu.files.listAll({ metadata: { project: "alpha" } })) console.log(f.file_id, f.name);
+
+await valyu.files.updateMetadata(up.file_id, { project: "beta" }); // replaces the whole object
+const bytes = await valyu.files.download(up.file_id); // { success, data: Buffer }
+const link = await valyu.files.getContentUrl(up.file_id); // signed URL, valid about 60 seconds
+
+// Use it in a task, next to a normal upload
+await valyu.deepresearch.create({
+  query: "Summarise the risk factors",
+  files: [{ file_id: up.file_id, context: "FY2025 annual report" }],
+});
+
+await valyu.files.delete(up.file_id);
+```
+
+In a workflow run, a file input value can be `{ file_id, context? }`.
+
 ### Monitor
 
 A monitor is a standing query. Valyu scores every new paper, preprint, clinical trial and patent from the sources you choose against it, and a match becomes an alert that can go to a signed webhook or email, return structured JSON, or start a DeepResearch task. Monitor is available on every plan until 1 January 2027, billed in credits; from then it needs a subscription plan. It works with any API key. A monitor's charges count against the spend cap of the key that created it, so a budget-capped key is the simplest way to bound what a monitor can spend.
