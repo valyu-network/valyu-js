@@ -54,6 +54,13 @@ import {
   SearchResult,
   DeepResearchCreateOptions,
   DeepResearchCreateResponse,
+  FileApiResult,
+  FileApiError,
+  FileContentOptions,
+  FileListOptions,
+  FileMetadata,
+  FileUploadOptions,
+  LibraryFile,
   DeepResearchStatusResponse,
   DeepResearchListResponse,
   DeepResearchUpdateResponse,
@@ -143,7 +150,7 @@ import {
   WorkflowConflictsPage,
 } from "./types";
 
-const SDK_VERSION = "2.13.4";
+const SDK_VERSION = "2.13.5";
 
 
 // The run-level `tier` option is deprecated. Warn once per process.
@@ -752,6 +759,45 @@ function monitorFailure(e: any): MonitorErrorResponse {
   return out;
 }
 
+const FILE_INLINE_MAX_BYTES = 7_000_000;
+
+const FILE_MEDIA_TYPES: Record<string, string> = {
+  pdf: "application/pdf", txt: "text/plain", md: "text/markdown", csv: "text/csv", json: "application/json",
+  html: "text/html", xml: "application/xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
+  gif: "image/gif", webp: "image/webp", svg: "image/svg+xml",
+  doc: "application/msword", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel", xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ppt: "application/vnd.ms-powerpoint", pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+};
+
+/** A light type check of a metadata object. The API checks keys, lengths and counts and gives the message. */
+function fileMetadataProblem(metadata: unknown): string | undefined {
+  if (metadata === undefined) return undefined;
+  if (metadata === null || typeof metadata !== "object" || Array.isArray(metadata)) return "metadata must be an object of string values";
+  for (const [k, v] of Object.entries(metadata)) {
+    if (typeof v !== "string") return `metadata.${k} must be a string`;
+  }
+  return undefined;
+}
+
+/** A failure result from an axios error, for the Files calls that read raw bytes (the body can be a buffer). */
+function fileFailure(e: any): FileApiError {
+  let data = e?.response?.data;
+  if (data && typeof data === "object" && typeof data.byteLength === "number") {
+    try { data = JSON.parse(Buffer.from(data).toString("utf8")); } catch { data = undefined; }
+  }
+  const body: Record<string, any> = data && typeof data === "object" ? data : {};
+  const out: FileApiError = {
+    success: false,
+    error: String(body.error || body.message || e?.message || "Request failed"),
+  };
+  if (typeof body.code === "string") out.code = body.code;
+  if (typeof e?.response?.status === "number") out.httpStatus = e.response.status;
+  const retryAfter = Number(e?.response?.headers?.["retry-after"]);
+  if (Number.isFinite(retryAfter)) out.retryAfter = retryAfter;
+  return out;
+}
+
 const MONITOR_OPTION_KEYS = [
   "query", "name", "sources", "active", "webhookUrl", "pauseAt",
   "emailAlerts", "emailRecipients", "digest", "deepResearch", "extract",
@@ -1301,6 +1347,32 @@ export class Valyu {
   };
 
   // Monitor API namespace
+  /**
+   * Files: your Files library. A file you upload once can be attached to many
+   * DeepResearch tasks (`files: [{ file_id }]`) and workflow runs (`{ file_id }`
+   * as a file input value). The organisation's platform key sees every file of the
+   * organisation; any other API key sees only the files it uploaded. A file that the
+   * key may not see answers `files.not_found`.
+   */
+  public files: {
+    /** One page of files, newest first. Up to 4 metadata filters. */
+    list: (options?: FileListOptions) => Promise<FileApiResult<{ files: LibraryFile[]; next_cursor: string | null }>>;
+    /** Every file that matches, page after page. Stops at the first error and yields it. */
+    listAll: (options?: Omit<FileListOptions, "cursor">) => AsyncGenerator<LibraryFile, FileApiError | void, unknown>;
+    /** Store a file. Up to about 7 MB it goes in one JSON request; a larger file goes straight to storage with a signed URL, then is completed. */
+    upload: (options: FileUploadOptions) => Promise<FileApiResult<LibraryFile>>;
+    /** Read one file, with the tasks that use it. */
+    get: (fileId: string) => Promise<FileApiResult<LibraryFile & { tasks: { task_id: string; attached_at: string }[] }>>;
+    /** Replace the WHOLE metadata object (keys you leave out are removed). */
+    updateMetadata: (fileId: string, metadata: FileMetadata) => Promise<FileApiResult<LibraryFile>>;
+    /** The bytes of a file. The API key is NOT sent to the storage URL. */
+    download: (fileId: string, options?: FileContentOptions) => Promise<FileApiResult<{ data: Buffer; contentType?: string }>>;
+    /** A signed URL for the file. It is valid for about 60 seconds. */
+    getContentUrl: (fileId: string, options?: FileContentOptions) => Promise<FileApiResult<{ url: string }>>;
+    /** Delete a file from the library. */
+    delete: (fileId: string) => Promise<FileApiResult<{ file_id: string; deleted: boolean }>>;
+  };
+
   public monitor: {
     create: (options: MonitorCreateOptions) => Promise<MonitorResponse>;
     list: (options?: MonitorListOptions) => Promise<MonitorListResponse>;
@@ -1515,6 +1587,22 @@ export class Valyu {
         sign: (o) => this._wf("POST", "/workflows/uploads", { body: { filename: o.filename, media_type: o.mediaType, size: o.size } }),
         upload: (o) => this._wfUpload(o),
       },
+    };
+
+    // Initialize Files namespace
+    this.files = {
+      list: this._filesList.bind(this),
+      listAll: this._filesListAll.bind(this),
+      upload: this._filesUpload.bind(this),
+      get: (id) => this._wf("GET", this._filePath(id)),
+      updateMetadata: (id, metadata) => {
+        const bad = fileMetadataProblem(metadata);
+        if (bad) return Promise.resolve({ success: false, error: bad } as FileApiError);
+        return this._wf("PATCH", this._filePath(id), { body: { metadata } });
+      },
+      download: this._filesDownload.bind(this),
+      getContentUrl: this._filesContentUrl.bind(this),
+      delete: (id) => this._wf("DELETE", this._filePath(id)),
     };
 
     // Initialize Monitor namespace
@@ -4559,6 +4647,131 @@ export class Valyu {
   }
 
   // -------------------------------------------------------------------------
+  // Files
+  // -------------------------------------------------------------------------
+
+  private _filePath(fileId: string, tail = ""): string {
+    return `/files/${encodeURIComponent(fileId)}${tail}`;
+  }
+
+  private async _filesList(options: FileListOptions = {}): Promise<FileApiResult<{ files: LibraryFile[]; next_cursor: string | null }>> {
+    const query: Record<string, any> = { limit: options.limit, cursor: options.cursor };
+    const bad = fileMetadataProblem(options.metadata);
+    if (bad) return { success: false, error: bad };
+    for (const [k, v] of Object.entries(options.metadata ?? {})) query[`metadata[${k}]`] = v;
+    return this._wf("GET", "/files", { query });
+  }
+
+  private async *_filesListAll(options: Omit<FileListOptions, "cursor"> = {}): AsyncGenerator<LibraryFile, FileApiError | void, unknown> {
+    let cursor: string | undefined;
+    for (;;) {
+      const page: any = await this._filesList({ ...options, cursor });
+      if (!page.success) return page;
+      for (const f of page.files) yield f;
+      if (!page.next_cursor) return;
+      cursor = page.next_cursor;
+    }
+  }
+
+  private async _filesUpload(options: FileUploadOptions): Promise<FileApiResult<LibraryFile>> {
+    const bad = fileMetadataProblem(options.metadata);
+    if (bad) return { success: false, error: bad };
+    let bytes: Uint8Array;
+    let filename = options.filename;
+    let mediaType = options.mediaType;
+    try {
+      const src = options.file;
+      if (typeof src === "string") {
+        const { readFile } = await import("fs/promises");
+        const path = await import("path");
+        bytes = await readFile(src);
+        filename = filename ?? path.basename(src);
+        mediaType = mediaType ?? FILE_MEDIA_TYPES[path.extname(src).slice(1).toLowerCase()] ?? "application/octet-stream";
+      } else if (typeof Blob !== "undefined" && src instanceof Blob) {
+        bytes = new Uint8Array(await src.arrayBuffer());
+        mediaType = mediaType ?? (src.type || undefined);
+      } else {
+        bytes = src as Uint8Array;
+      }
+    } catch (e: any) {
+      return { success: false, error: `Could not read the file: ${e?.message ?? e}` };
+    }
+    if (!filename) return { success: false, error: "filename is required" };
+    if (!mediaType) return { success: false, error: "mediaType is required" };
+
+    const inlineMax = options.inlineMaxBytes ?? FILE_INLINE_MAX_BYTES;
+    if (bytes.byteLength <= inlineMax) {
+      const data = `data:${mediaType};base64,${Buffer.from(bytes).toString("base64")}`;
+      return this._wf("POST", "/files", {
+        body: { filename, mediaType, data, ...(options.metadata ? { metadata: options.metadata } : {}) },
+      });
+    }
+
+    const signed: any = await this._wf("POST", "/files/uploads", {
+      body: { filename, mediaType, bytes: bytes.byteLength, ...(options.metadata ? { metadata: options.metadata } : {}) },
+    });
+    if (!signed.success) return signed;
+    try {
+      // A plain request with exactly the returned headers: the signed URL carries its own authorisation, so the API key stays out of it.
+      await axios.request({
+        method: signed.method ?? "PUT",
+        url: signed.url,
+        data: bytes,
+        headers: { ...(signed.headers ?? {}) },
+        timeout: this.timeout,
+        maxBodyLength: Infinity,
+        maxContentLength: Infinity,
+      });
+    } catch (e: any) {
+      return { success: false, error: `Upload failed: ${e?.response?.status ?? e?.message}`, httpStatus: e?.response?.status };
+    }
+    return this._wf("POST", `/files/uploads/${encodeURIComponent(signed.upload_id)}/complete`);
+  }
+
+  /** Ask the API for the content. Gives the redirect target, or the bytes when the API answers them directly. */
+  private async _filesContentRequest(fileId: string, options: FileContentOptions): Promise<FileApiResult<{ location?: string; data?: Buffer; contentType?: string }>> {
+    try {
+      const response = await this.client.get(`${this.baseUrl}${this._filePath(fileId, "/content")}`, {
+        headers: this.headers,
+        timeout: this.timeout,
+        params: options.inline ? { inline: 1 } : undefined,
+        maxRedirects: 0,
+        responseType: "arraybuffer",
+        validateStatus: (status: number) => status >= 200 && status < 400,
+      });
+      const location = response.headers?.location as string | undefined;
+      if (response.status >= 300 && response.status < 400) {
+        return typeof location === "string" && location
+          ? { success: true, location }
+          : { success: false, error: "The API sent a redirect with no Location", httpStatus: response.status };
+      }
+      return { success: true, data: Buffer.from(response.data), contentType: response.headers?.["content-type"] as string | undefined };
+    } catch (e: any) {
+      return fileFailure(e);
+    }
+  }
+
+  private async _filesContentUrl(fileId: string, options: FileContentOptions = {}): Promise<FileApiResult<{ url: string }>> {
+    const r: any = await this._filesContentRequest(fileId, options);
+    if (!r.success) return r;
+    if (!r.location) return { success: false, error: "The API did not redirect to a download URL" };
+    return { success: true, url: r.location };
+  }
+
+  private async _filesDownload(fileId: string, options: FileContentOptions = {}): Promise<FileApiResult<{ data: Buffer; contentType?: string }>> {
+    const r: any = await this._filesContentRequest(fileId, options);
+    if (!r.success) return r;
+    if (r.data) return { success: true, data: r.data, contentType: r.contentType };
+    try {
+      // The bare axios has no default headers, so the API key does not reach the storage host.
+      const response = await axios.get(r.location, { responseType: "arraybuffer", timeout: this.timeout, maxRedirects: 5 });
+      return { success: true, data: Buffer.from(response.data), contentType: response.headers?.["content-type"] as string | undefined };
+    } catch (e: any) {
+      return { success: false, error: `Download failed: ${e?.response?.status ?? e?.message}`, httpStatus: e?.response?.status };
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Monitor
   // -------------------------------------------------------------------------
 
@@ -4904,6 +5117,16 @@ export type {
   DeepResearchCostDetailTool,
   DeepResearchCostDetailDataset,
   FileAttachment,
+  FileUploadAttachment,
+  FileIdAttachment,
+  DeepResearchAttachment,
+  FileMetadata,
+  LibraryFile,
+  FileListOptions,
+  FileUploadOptions,
+  FileContentOptions,
+  FileApiError,
+  FileApiResult,
   CoverArt,
   MCPServerConfig,
   DeepResearchSearchConfig,

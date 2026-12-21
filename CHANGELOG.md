@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.13.5
+
+- New `files` namespace for the Files library: `list` (with `limit`, `cursor` and up to 4 `metadata` filters), `listAll` (an async iterator over all pages), `upload`, `get`, `updateMetadata` (replaces the whole metadata object), `download`, `getContentUrl` and `delete`. `upload` takes bytes, a `Blob` or, in Node, a file path. It sends a file of up to about 7 MB in one request, and sends a larger file straight to storage with a signed URL. `download` follows the redirect without the API key. A key that is not the platform key of the organisation sees only the files it uploaded. The Files API is not in production yet: do not use this release until it is.
+- `deepresearch.create()`: an item of `files` can be `{ file_id, context? }` for a file in the library, as well as an upload. An upload can have `metadata`, and then it is also kept in the library. Task responses can have `attachments`, and an attachment can have `file_id`. New types `FileUploadAttachment`, `FileIdAttachment`, `DeepResearchAttachment`, `LibraryFile`, `FileMetadata`, `FileListOptions`, `FileUploadOptions`, `FileContentOptions`, `FileApiResult` and `FileApiError`.
+- Workflows: a file input of `workflows.runs.start()` can be `{ file_id, context? }`.
+
 ## 2.13.4
 
 - Workflows: new `runs.conflicts(runId, stepId, { limit, cursor, status })` lists the conflicts that a verify step found and how it decided each one. It is paged (`limit` 1 to 50, `next_cursor`), and open conflicts come first. A run with no stored conflicts, or a step that is not done, answers `conflicts_available: false` with `conflicts_unavailable_reason`. New types `WorkflowConflictsPage`, `WorkflowConflictsOptions`, `WorkflowConflict` (with `WorkflowConflictSide` and `WorkflowConflictSource`), `WorkflowConflictStatus` (`resolved`, `kept_both`, `removed`, `open`) and `WorkflowConflictSummary`.
